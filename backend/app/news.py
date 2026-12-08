@@ -19,6 +19,7 @@ import httpx
 from PIL import Image, ImageOps, UnidentifiedImageError
 
 from . import intelligence
+from .config import low_memory_mode
 from .db import sb
 from .feeds import FEEDS, INTEREST_KEYWORDS, NEWS_TOPIC_RULES
 from .intelligence import content_recommendations, fast_search, hybrid_search
@@ -1355,6 +1356,7 @@ def search_discovery(
     use_semantic_search: bool = True,
 ) -> dict:
     """Search the saved archive and query a public news RSS search independently of Trending."""
+    use_semantic_search = use_semantic_search and not low_memory_mode()
     if period not in {"all", "latest", "historical"}:
         raise ValueError(f"Unsupported news period: {period}")
     if scope not in {"all", "philippines", "international"}:

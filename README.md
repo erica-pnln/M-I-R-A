@@ -53,7 +53,7 @@ uvicorn app.main:app --reload --port 8000
 ```
 API docs: http://localhost:8000/docs
 
-The Sentence Transformers model (`sentence-transformers/all-MiniLM-L6-v2`) downloads from Hugging Face when semantic search is first used. The backend caches article embeddings and stores them in Supabase; it only re-embeds changed article text. NLP analysis uses spaCy's English model and VADER sentiment.
+The Sentence Transformers model (`sentence-transformers/all-MiniLM-L6-v2`) downloads from Hugging Face when semantic search is first used. The backend caches article embeddings and stores them in Supabase; it only re-embeds changed article text. NLP analysis uses spaCy's English model and VADER sentiment. On memory-limited hosts, set `MIRA_LOW_MEMORY_MODE=true` to skip transformer preloading and use BM25-only news search; semantic search is disabled in this mode.
 
 All provider requests are routed through the FastAPI backend. Keep AI credentials only in `backend/.env`; never add them to frontend environment variables. Gemini remains supported, and xAI/Hugging Face use their OpenAI-compatible chat-completions APIs. Image-capable models are explicitly marked in the registry, so image payloads are never sent to text-only models.
 

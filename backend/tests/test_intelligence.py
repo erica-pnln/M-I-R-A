@@ -153,6 +153,38 @@ class IntelligenceTests(unittest.TestCase):
         self.assertIn("http://localhost:3001", configured)
         self.assertIn("http://127.0.0.1:3001", configured)
 
+    def test_low_memory_mode_skips_semantic_model_preload(self):
+        with (
+            patch.dict("os.environ", {"MIRA_LOW_MEMORY_MODE": "true"}),
+            patch.object(news, "_ensure_cached"),
+            patch.object(news, "start_refresh_background"),
+            patch.object(intelligence, "preload_semantic_search") as preload,
+        ):
+            main.preload_news_cache()
+
+        preload.assert_not_called()
+
+    def test_low_memory_mode_uses_bm25_instead_of_semantic_search(self):
+        with (
+            patch.dict("os.environ", {"MIRA_LOW_MEMORY_MODE": "true"}),
+            patch.dict(news._cache, {"items": [], "stored_loaded": True}),
+            patch.dict(news._search_cache, {}, clear=True),
+            patch.object(news, "sb", None),
+            patch.object(news, "_schedule_image_enrichment"),
+            patch.object(
+                news,
+                "_pull_feeds",
+                new=AsyncMock(return_value=[([], None)]),
+            ),
+            patch.object(news, "hybrid_search") as semantic_search,
+        ):
+            result = news.search_discovery(
+                "local news", section="local", load_archive=False
+            )
+
+        semantic_search.assert_not_called()
+        self.assertIn("bm25", result["mode"])
+
     def test_search_discovery_fetches_query_results_and_archives_source_metadata(self):
         article = {
             "id": "eala-story",

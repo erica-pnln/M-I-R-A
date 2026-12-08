@@ -31,6 +31,12 @@ SUPABASE_SERVICE_KEY = os.getenv("SUPABASE_SERVICE_KEY", "")
 NEWS_REFRESH_TOKEN = os.getenv("NEWS_REFRESH_TOKEN", "")
 
 
+def low_memory_mode() -> bool:
+    return os.getenv("MIRA_LOW_MEMORY_MODE", "").strip().casefold() in {
+        "1", "true", "yes", "on",
+    }
+
+
 def _cors_origins(value: str | None) -> list[str]:
     origins = [origin.strip() for origin in (value or "").split(",") if origin.strip()]
     if not origins:

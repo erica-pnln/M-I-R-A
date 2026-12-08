@@ -25,7 +25,7 @@ from postgrest.exceptions import APIError
 
 from . import ai, ask_story, ask_story_research, intelligence, news
 from .auth import optional_user, require_user
-from .config import CORS_ORIGINS, NEWS_REFRESH_TOKEN
+from .config import CORS_ORIGINS, NEWS_REFRESH_TOKEN, low_memory_mode
 from .db import sb
 from .media_sources import (
     classify_publisher,
@@ -208,11 +208,12 @@ def preload_news_cache() -> None:
     except Exception:
         logger.exception("Could not preload the stored news cache")
     news.start_refresh_background()
-    threading.Thread(
-        target=intelligence.preload_semantic_search,
-        name="mira-search-model",
-        daemon=True,
-    ).start()
+    if not low_memory_mode():
+        threading.Thread(
+            target=intelligence.preload_semantic_search,
+            name="mira-search-model",
+            daemon=True,
+        ).start()
 
 
 class Msg(BaseModel):
