@@ -709,6 +709,8 @@ def _enrich_missing_images(
 def _schedule_image_enrichment(
     items: list[dict] | None = None, *, resolve_google_urls: bool = True
 ) -> None:
+    if low_memory_mode():
+        return
     global _image_enrichment_running
     requested_items = _cache["items"] if items is None else items
     with _image_enrichment_lock:

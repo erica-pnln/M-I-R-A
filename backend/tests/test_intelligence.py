@@ -164,6 +164,22 @@ class IntelligenceTests(unittest.TestCase):
 
         preload.assert_not_called()
 
+    def test_low_memory_mode_skips_background_image_enrichment(self):
+        with (
+            patch.dict("os.environ", {"MIRA_LOW_MEMORY_MODE": "true"}),
+            patch.dict(news._cache, {"items": [{
+                "id": "missing-image",
+                "url": "https://example.test/story",
+                "image": None,
+            }]}),
+            patch.object(news, "_image_enrichment_pending", {}),
+            patch.object(news, "_image_enrichment_running", False),
+            patch.object(news.threading, "Thread") as thread,
+        ):
+            news._schedule_image_enrichment()
+
+        thread.assert_not_called()
+
     def test_low_memory_mode_uses_bm25_instead_of_semantic_search(self):
         with (
             patch.dict("os.environ", {"MIRA_LOW_MEMORY_MODE": "true"}),
