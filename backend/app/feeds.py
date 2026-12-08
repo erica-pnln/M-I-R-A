@@ -96,7 +96,7 @@ NEWS_TOPIC_RULES = {
             "democrat", "democrats", "republican", "republicans", "midterm election",
             "vice president", "vice-president", "senate impeachment court",
             "supreme court", "prime minister", "parliamentary", "mp", "mps", "trump",
-            "macron",
+            "macron", "international criminal court", "war on drugs", "drug war",
         ],
         "support": [
             "protest", "protests", "protester", "protesters", "rally", "rallies",

@@ -66,7 +66,7 @@ class AskStoryTests(unittest.TestCase):
             "news_summarization",
         )
 
-    def test_quick_ask_story_tasks_use_a_smaller_output_budget(self):
+    def test_ask_story_tasks_use_task_specific_output_budgets(self):
         spec = ask_story.AskStoryModel(
             provider="test",
             model="test-model",
@@ -77,7 +77,7 @@ class AskStoryTests(unittest.TestCase):
 
         self.assertEqual(
             ask_story._request(spec, [], "", "story_chat")["max_tokens"],
-            512,
+            1024,
         )
         self.assertEqual(
             ask_story._request(spec, [], "", "research")["max_tokens"],
@@ -86,6 +86,25 @@ class AskStoryTests(unittest.TestCase):
         self.assertEqual(
             ask_story._request(spec, [], "", "article_generation")["max_tokens"],
             1800,
+        )
+
+    def test_article_token_override_does_not_reduce_chat_budget(self):
+        spec = ask_story.AskStoryModel(
+            provider="test",
+            model="test-model",
+            api_key="test-key",
+            base_url="https://example.test/v1",
+            tasks=ask_story.TASKS,
+        )
+        os.environ["ASK_STORY_ARTICLE_MAX_TOKENS"] = "1900"
+
+        self.assertEqual(
+            ask_story._request(spec, [], "", "article_generation")["max_tokens"],
+            1900,
+        )
+        self.assertEqual(
+            ask_story._request(spec, [], "", "story_chat")["max_tokens"],
+            1024,
         )
 
     def test_gemini_is_dedicated_to_ask_story(self):
@@ -189,6 +208,71 @@ class AskStoryTests(unittest.TestCase):
         self.assertEqual(fallback_messages[-2]["role"], "assistant")
         self.assertIn("The lead", fallback_messages[-2]["content"])
         self.assertIn("Continue the answer", fallback_messages[-1]["content"])
+
+    def test_stream_continues_when_limited_or_closed_without_terminal_marker(self):
+        model = ask_story.AskStoryModel(
+            "test", "text-model", "key", "https://example.test/v1",
+            ("story_chat",),
+        )
+
+        class FakeResponse:
+            is_error = False
+
+            def __init__(self, lines):
+                self.lines = lines
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def iter_lines(self):
+                yield from self.lines
+
+        completed_lines = [
+            'data: {"choices":[{"delta":{"content":"Completed answer."},"finish_reason":null}]}',
+            'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}',
+            "data: [DONE]",
+        ]
+        for first_lines in (
+            [
+                'data: {"choices":[{"delta":{"content":"Part one. "},"finish_reason":null}]}',
+                'data: {"choices":[{"delta":{},"finish_reason":"length"}]}',
+                "data: [DONE]",
+            ],
+            [
+                'data: {"choices":[{"delta":{"content":"Part one. "},"finish_reason":null}]}',
+            ],
+        ):
+            with self.subTest(first_lines=first_lines), patch.object(
+                ask_story, "models_for_task", return_value=[model]
+            ), patch.object(ask_story, "sb", None), patch.object(
+                ask_story.httpx,
+                "stream",
+                side_effect=[
+                    FakeResponse(first_lines),
+                    FakeResponse(completed_lines),
+                ],
+            ) as stream_request:
+                result = list(ask_story.generate_stream(
+                    [{"role": "user", "content": "Question"}],
+                    "System",
+                    task="story_chat",
+                ))
+
+            self.assertEqual(
+                result,
+                [
+                    ("Part one. ", model.model),
+                    ("Completed answer.", model.model),
+                ],
+            )
+            continuation_messages = stream_request.call_args_list[1].kwargs[
+                "json"
+            ]["messages"]
+            self.assertIn("Part one.", continuation_messages[-2]["content"])
+            self.assertIn("Continue the answer", continuation_messages[-1]["content"])
 
     def test_authentication_error_does_not_fall_back(self):
         failure = ask_story.AskStoryFailure(

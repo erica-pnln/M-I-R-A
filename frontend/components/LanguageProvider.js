@@ -42,8 +42,9 @@ export function LanguageProvider({ children }) {
       }
 
       try {
+        const headers = { Authorization: `Bearer ${session.access_token}` };
         const response = await fetch(`${API_BASE}/api/profile/preferences`, {
-          headers: { Authorization: `Bearer ${session.access_token}` },
+          headers,
         });
         if (!response.ok) {
           const error = new Error(`Preferences request failed (${response.status})`);
@@ -55,7 +56,7 @@ export function LanguageProvider({ children }) {
           setLanguage(preferences.system_language || preferences.language || "en");
         }
       } catch (error) {
-        if (active && error.status !== 401) {
+        if (active && error.status !== 401 && error.status !== 403) {
           console.error("Could not load MIRA system language:", error);
         }
       }

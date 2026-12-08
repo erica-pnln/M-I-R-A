@@ -16,9 +16,12 @@ async function getOptionalSession() {
   }
 }
 
-export async function api(path, { method = "GET", body } = {}) {
+export async function api(path, { method = "GET", body, headers: extraHeaders = {} } = {}) {
   const isFormData = typeof FormData !== "undefined" && body instanceof FormData;
-  const headers = body !== undefined && !isFormData ? { "Content-Type": "application/json" } : {};
+  const isBlob = typeof Blob !== "undefined" && body instanceof Blob;
+  const isRawBody = isFormData || isBlob;
+  const headers = { ...extraHeaders };
+  if (body !== undefined && !isRawBody) headers["Content-Type"] = "application/json";
   if (supabase) {
     const data = { session: await getOptionalSession() };
     if (data.session) headers.Authorization = `Bearer ${data.session.access_token}`;
@@ -30,7 +33,7 @@ export async function api(path, { method = "GET", body } = {}) {
       res = await fetch(API_BASE + path, {
         method,
         headers,
-        body: body === undefined ? undefined : isFormData ? body : JSON.stringify(body),
+        body: body === undefined ? undefined : isRawBody ? body : JSON.stringify(body),
       });
       break;
     } catch (error) {
@@ -56,7 +59,9 @@ export async function api(path, { method = "GET", body } = {}) {
 
 export async function apiStream(path, { body, onToken, onStatus } = {}) {
   const isFormData = typeof FormData !== "undefined" && body instanceof FormData;
-  const headers = body !== undefined && !isFormData ? { "Content-Type": "application/json" } : {};
+  const isBlob = typeof Blob !== "undefined" && body instanceof Blob;
+  const isRawBody = isFormData || isBlob;
+  const headers = body !== undefined && !isRawBody ? { "Content-Type": "application/json" } : {};
   if (supabase) {
     const data = { session: await getOptionalSession() };
     if (data.session) headers.Authorization = `Bearer ${data.session.access_token}`;
@@ -67,7 +72,7 @@ export async function apiStream(path, { body, onToken, onStatus } = {}) {
     res = await fetch(API_BASE + path, {
       method: "POST",
       headers,
-      body: body === undefined ? undefined : isFormData ? body : JSON.stringify(body),
+      body: body === undefined ? undefined : isRawBody ? body : JSON.stringify(body),
     });
   } catch (error) {
     if (error instanceof TypeError) {

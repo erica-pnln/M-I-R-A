@@ -148,7 +148,7 @@ export default function AskStoryHistory() {
                     </p>
                   </div>
                   {selected.article_id && (
-                    <Link className="btn-ghost" href={`/story/${encodeURIComponent(selected.article_id)}`}>
+                    <Link className="btn-ghost" href={`/story?id=${encodeURIComponent(selected.article_id)}`}>
                       {t("View selected story")}
                     </Link>
                   )}

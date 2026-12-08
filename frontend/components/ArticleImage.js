@@ -1,12 +1,18 @@
 import { useEffect, useRef, useState } from "react";
-import { API_BASE } from "@/lib/api";
+import { API_BASE, api } from "@/lib/api";
 import { getCachedArticleImage, putCachedArticleImage } from "@/lib/newsCache";
 import { useLanguage } from "@/components/LanguageProvider";
 
 const IMAGE_TIMEOUT_MS = 10000;
 const DIRECT_IMAGE_FALLBACK_MS = 5000;
 
-export default function ArticleImage({ article, className = "", priority = false }) {
+export default function ArticleImage({
+  article,
+  className = "",
+  priority = false,
+  fallbackDelayMs = DIRECT_IMAGE_FALLBACK_MS,
+  resolveMissingImage = false,
+}) {
   const { t } = useLanguage();
   const frameRef = useRef(null);
   const proxyFallbackRef = useRef(null);
@@ -14,14 +20,42 @@ export default function ArticleImage({ article, className = "", priority = false
   const proxyInProgressRef = useRef(false);
   const directFailedRef = useRef(false);
   const imageLoadedRef = useRef(false);
-  const [status, setStatus] = useState(article.image ? "loading" : "failed");
+  const [status, setStatus] = useState(article.image || resolveMissingImage ? "loading" : "failed");
   const [imageSrc, setImageSrc] = useState(null);
-  const imageUrl = article.image
-    ? `${API_BASE}/api/articles/${article.id}/image`
+  const [resolvedImage, setResolvedImage] = useState(null);
+  const articleImage = article.image || (
+    resolvedImage?.articleId === article.id ? resolvedImage.url : null
+  );
+  const imageUrl = articleImage
+    ? `${API_BASE}/api/articles/${article.id}/image?source=${encodeURIComponent(articleImage)}`
     : null;
+  const imageCacheKey = `${article.id}:${articleImage || ""}`;
 
   useEffect(() => {
-    setStatus(imageUrl ? "loading" : "failed");
+    if (article.image || !resolveMissingImage) return undefined;
+    let cancelled = false;
+    setStatus("loading");
+    api(`/api/articles/${encodeURIComponent(article.id)}?retry_image=true`)
+      .then((result) => {
+        if (cancelled) return;
+        if (result.image) {
+          setResolvedImage({ articleId: article.id, url: result.image });
+        } else {
+          setStatus("failed");
+        }
+      })
+      .catch((imageError) => {
+        if (cancelled) return;
+        console.warn("Could not resolve a missing MIRA article image:", imageError);
+        setStatus("failed");
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [article.id, article.image, resolveMissingImage]);
+
+  useEffect(() => {
+    setStatus(imageUrl || resolveMissingImage ? "loading" : "failed");
     setImageSrc(null);
     proxyAttemptedRef.current = false;
     proxyInProgressRef.current = false;
@@ -59,7 +93,7 @@ export default function ArticleImage({ article, className = "", priority = false
         if (objectUrl) URL.revokeObjectURL(objectUrl);
         objectUrl = URL.createObjectURL(blob);
         setImageSrc(objectUrl);
-        putCachedArticleImage(article.id, blob).catch((cacheError) => {
+        putCachedArticleImage(imageCacheKey, blob).catch((cacheError) => {
           console.warn("Could not save a cached MIRA article image:", cacheError);
         });
       } catch (imageError) {
@@ -77,11 +111,16 @@ export default function ArticleImage({ article, className = "", priority = false
     proxyFallbackRef.current = loadProxyImage;
 
     async function loadImage() {
-      setImageSrc(article.image || null);
+      setImageSrc(articleImage);
+      fallbackTimer = setTimeout(
+        () => loadProxyImage(false),
+        fallbackDelayMs,
+      );
       try {
-        const cachedImage = await getCachedArticleImage(article.id);
+        const cachedImage = await getCachedArticleImage(imageCacheKey);
         if (cancelled) return;
         if (cachedImage && !imageLoadedRef.current) {
+          clearTimeout(fallbackTimer);
           if (objectUrl) URL.revokeObjectURL(objectUrl);
           objectUrl = URL.createObjectURL(cachedImage);
           setImageSrc(objectUrl);
@@ -94,11 +133,6 @@ export default function ArticleImage({ article, className = "", priority = false
       if (!navigator.onLine) {
         return;
       }
-
-      fallbackTimer = setTimeout(
-        () => loadProxyImage(false),
-        DIRECT_IMAGE_FALLBACK_MS,
-      );
     }
 
     if (priority || typeof IntersectionObserver === "undefined" || !frameRef.current) {
@@ -122,9 +156,9 @@ export default function ArticleImage({ article, className = "", priority = false
       proxyFallbackRef.current = null;
       if (objectUrl) URL.revokeObjectURL(objectUrl);
     };
-  }, [article.id, article.image, imageUrl, priority]);
+  }, [article.id, article.image, articleImage, fallbackDelayMs, imageCacheKey, imageUrl, priority, resolveMissingImage]);
 
-  if (imageUrl && status !== "failed") {
+  if ((imageUrl || resolveMissingImage) && status !== "failed") {
     return (
       <div ref={frameRef} className={`article-image-frame ${className}`}>
         {status === "loading" && <span className="article-image-skeleton" aria-hidden="true" />}

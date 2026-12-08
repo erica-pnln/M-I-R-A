@@ -6,6 +6,7 @@ import { getDirectLivePageUrl, getDirectLiveUrl, getOfficialRadioSourceUrl } fro
 import { getLiveCategories, getMediaSearchScore } from "@/lib/mediaDiscovery";
 import MediaPreview from "@/components/MediaPreview";
 import { MediaDiscoveryCategories, MediaDiscoverySearch } from "@/components/MediaDiscoveryControls";
+import { useLanguage } from "@/components/LanguageProvider";
 
 const LIVE_CATEGORIES = [
   "All Channels",
@@ -34,6 +35,7 @@ function getOfflineLiveChannels(channels) {
 }
 
 function LiveChannelCard({ channel }) {
+  const { t } = useLanguage();
   const streamUrl = getDirectLiveUrl(channel.url, channel.is_live === true);
   const livePageUrl = getDirectLivePageUrl(channel.live_page_url);
   const sourceUrl = getOfficialRadioSourceUrl(channel.source_page_url);
@@ -47,23 +49,23 @@ function LiveChannelCard({ channel }) {
         <h3 className="mt-1 font-display text-lg font-bold">{channel.title}</h3>
         {categories.length > 0 && (
           <div className="media-card-categories">
-            {categories.map((category) => <span key={category}>{category}</span>)}
+            {categories.map((category) => <span key={category}>{t(category)}</span>)}
           </div>
         )}
         {destination ? (
           <>
             <p className="mt-3 text-xs text-white/50">
               {streamUrl
-                ? "Verified active broadcast."
+                ? t("Verified active broadcast.")
                 : livePageUrl
-                  ? "Open the broadcaster’s official live page for current availability."
-                  : "Official broadcaster source. A live stream may not be available there."}
+                  ? t("Open the broadcaster’s official live page for current availability.")
+                  : t("Official broadcaster source. A live stream may not be available there.")}
             </p>
             <span className="btn mt-3 inline-block !px-4 !py-2 text-xs">
-              {streamUrl ? "Watch Live ↗" : livePageUrl ? "Open Live Page ↗" : "Visit Official Source ↗"}
+              {streamUrl ? t("Watch Live") : livePageUrl ? t("Open Live Page") : t("Visit Official Source")} ↗
             </span>
           </>
-        ) : <p className="mt-4 text-xs text-white/50">No direct live page is currently verified.</p>}
+        ) : <p className="mt-4 text-xs text-white/50">{t("No direct live page is currently verified.")}</p>}
       </div>
     </>
   );
@@ -78,6 +80,7 @@ function LiveChannelCard({ channel }) {
 }
 
 export default function LivePage() {
+  const { t } = useLanguage();
   const [channels, setChannels] = useState([]);
   const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
@@ -167,27 +170,27 @@ export default function LivePage() {
           />
         )}
         <div className="home-hero-copy">
-          <p className="label">Trusted coverage</p>
-          <h1 className="font-display">{channels[0]?.title || "Live News"}</h1>
+          <p className="label">{t("Trusted coverage")}</p>
+          <h1 className="font-display">{channels[0]?.title || t("Live News")}</h1>
         </div>
         <div className="home-hero-actions">
           <MediaDiscoverySearch
             className="media-discovery-search-hero"
             searchValue={search}
             onSearchChange={setSearch}
-            searchLabel="Search live broadcasts"
-            placeholder="Search stations, publishers, languages, or locations"
+            searchLabel={t("Search live broadcasts")}
+            placeholder={t("Search stations, publishers, languages, or locations")}
           />
         </div>
       </header>
-      {error && <p role="status" className="rounded-2xl border border-amber-300/20 bg-amber-300/5 px-4 py-3 text-sm text-white/70">{error}</p>}
-      {notice && <p className="rounded-2xl border border-blue-300/20 bg-blue-300/5 px-4 py-3 text-sm text-white/70">{notice}</p>}
+      {error && <p role="status" className="rounded-2xl border border-amber-300/20 bg-amber-300/5 px-4 py-3 text-sm text-white/70">{t(error)}</p>}
+      {notice && <p className="rounded-2xl border border-blue-300/20 bg-blue-300/5 px-4 py-3 text-sm text-white/70">{t(notice)}</p>}
       <MediaDiscoveryCategories
         categories={categories}
         selectedCategory={selectedCategory}
         onSelectCategory={setSelectedCategory}
       />
-      {loading ? <p className="home-empty">Loading verified live broadcasts…</p> : filteredChannels.length ? (
+      {loading ? <p className="home-empty">{t("Loading verified live broadcasts…")}</p> : filteredChannels.length ? (
         <div className="live-grid">
           {filteredChannels.map((channel) => (
             <LiveChannelCard key={channel.url || `${channel.publisher}-${channel.title}`} channel={channel} />
@@ -196,10 +199,10 @@ export default function LivePage() {
       ) : (
         <p className="home-empty" role="status">
           {search.trim()
-            ? `No stations or broadcasts match “${search.trim()}”. Try another keyword or category.`
+            ? t("No stations or broadcasts match “{query}”. Try another keyword or category.", { query: search.trim() })
             : selectedCategory === "All Channels"
-              ? "No verified broadcaster channels are available right now."
-              : `No broadcaster channels are currently available in ${selectedCategory}.`}
+              ? t("No verified broadcaster channels are available right now.")
+              : t("No broadcaster channels are currently available in {category}.", { category: t(selectedCategory) })}
         </p>
       )}
     </div>

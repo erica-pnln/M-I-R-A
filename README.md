@@ -12,7 +12,19 @@ Prototype codebase for the MIRA system: a Philippine-focused, globally aware new
 | Design reference | Static HTML prototype | `design-prototype/` |
 
 ## 1. Supabase
-Supabase is already configured for this project. In its SQL Editor, run `supabase/schema.sql` to add or update the tables, policies, user language preferences, search history, AI provider usage records, and pgvector search function. For an existing deployment, also run `supabase/migrations/20261111_chat_projects.sql`, `supabase/migrations/20261112_journalism_onboarding.sql`, `supabase/migrations/20261112_regional_articles.sql`, `supabase/migrations/20261117_ai_usage.sql`, `supabase/migrations/20261121_ai_language.sql`, `supabase/migrations/20261121_system_language.sql`, and `supabase/migrations/20261122_news_author.sql`. Keep the service-role key exclusively in the backend environment.
+Supabase is already configured for this project. In its SQL Editor, run `supabase/schema.sql` to add or update the tables, policies, user language preferences, search history, AI provider usage records, and pgvector search function. For an existing deployment, run the applicable migrations in `supabase/migrations/`, including `supabase/migrations/20261127_remove_face_auth_and_restore_password_access.sql`. This migration permanently deletes the obsolete face-template table and restores access for authenticated email/password sessions while retaining per-user row-level security.
+
+For email-confirmation registration, enable **Confirm email** in Supabase. In **Authentication → Email Templates → Confirm signup**, remove any `{{ .Token }}` OTP text and use the confirmation link instead, for example:
+
+```html
+<h2>Confirm your email</h2>
+<p>Click below to verify your MIRA account:</p>
+<p><a href="{{ .ConfirmationURL }}">Confirm email</a></p>
+```
+
+Add your frontend URL, including `/login?emailVerified=1`, to the Supabase Auth redirect allow list. New accounts can require email confirmation; after confirming, users can sign in with their email and password. If email confirmation is disabled in Supabase, newly created accounts are signed in immediately.
+
+Backend APIs validate the Supabase user session and use the service-role client for database operations. Direct Supabase database access remains subject to per-user row-level security.
 
 ## 2. Backend
 ```bash
@@ -25,6 +37,9 @@ python -m spacy download en_core_web_sm
 # GEMINI_API_KEY, XAI_API_KEY, and HF_TOKEN are optional; configure at least one.
 # HF_TOKEN needs Hugging Face Inference Providers permission. HF_MODEL defaults to
 # CohereLabs/tiny-aya-global; configure HF_MODEL to select another available model.
+# A rejected custom HF_MODEL falls back to CohereLabs/tiny-aya-global; optional
+# HF_FALLBACK_MODELS accepts comma-separated text-model fallbacks. Set
+# HF_FALLBACK_MODEL_COST_PER_1K_TOKENS to include them under an AI cost cap.
 # Optional: GEMINI_ANALYSIS_API_KEY and GEMINI_ANALYSIS_MODEL select a separate
 # Gemini credential/model for story analysis and summaries.
 # Optional model selection: GEMINI_MODEL, XAI_MODEL, XAI_VISION_MODEL,
@@ -76,7 +91,7 @@ Open http://localhost:3000
 ## Features included
 - Full-width, responsive dashboard with trending coverage, personalized recommendations, latest news, search, and paginated loading
 - Shared Philippine broadcaster metadata connects multilingual News filters, searchable Live radio-station listings, and verified podcast episodes across the three sections
-- Guided account onboarding for up to three journalism fields and preferred news topics; both can be updated in Settings
+- Users go directly to the dashboard after sign-in and authentication; journalism fields and news interests can be set in Settings
 - A shared English, Filipino, and Bisaya interface translation system, with separate saved system-language and AI-response-language preferences
 - Settings for news interests and up to three journalism fields, plus reading, search, saved-story, and conversation history
 - Personalized recommendations use the existing TF-IDF model with selected news topics, reading history, saved stories, and language terms
@@ -86,7 +101,7 @@ Open http://localhost:3000
 - MIRA AI Chat (general research assistant)
 - MIRA AI Chat, Ask Story, article analysis, and summaries follow the account's independently selected AI-response language
 - Project-organized chat history, writing-coach feedback, and temporary PDF/image/audio/text uploads with local image previews
-- Ask This Story uses cached article summaries for quick questions; full article retrieval and live source research are reserved for explicit deep-research tasks.
+- Ask This Story retrieves full article text for questions when available and clearly labels its cached-summary fallback; for journalism questions, it checks relevant trusted reports already indexed in MIRA when the selected article lacks an answer, attributes supplementary claims, and links cited sources. Live supporting-source research remains available for explicit deep-research tasks.
 - AI News Analysis that separates *what the article states* from *AI interpretation*
 - BM25 + sentence-embedding hybrid search, pgvector-backed retrieval, and RAG citations in chat and story analysis
 - spaCy entity extraction and lemmatization, TF-IDF keywords, VADER sentiment, LDA topics, and K-means clustering

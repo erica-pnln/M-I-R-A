@@ -430,7 +430,7 @@ export default function Settings() {
             <ul className="divide-y divide-white/10">
               {history.map((item) => (
                 <li key={item.id} className="py-2">
-                  <Link className="block text-sm hover:underline" href={`/story/${item.article_id}`}>{item.title || t("Untitled article")}</Link>
+                  <Link className="block text-sm hover:underline" href={`/story?id=${encodeURIComponent(item.article_id)}`}>{item.title || t("Untitled article")}</Link>
                   <span className="text-xs text-white/50">{item.source || t("News")} · {activityDate(item.viewed_at, language, t)}</span>
                 </li>
               ))}
@@ -454,7 +454,7 @@ export default function Settings() {
             <ul className="divide-y divide-white/10">
               {favorites.map((item) => (
                 <li key={item.article_id} className="py-2">
-                  <Link className="block text-sm hover:underline" href={`/story/${item.article_id}`}>{item.title || t("Untitled article")}</Link>
+                  <Link className="block text-sm hover:underline" href={`/story?id=${encodeURIComponent(item.article_id)}`}>{item.title || t("Untitled article")}</Link>
                   <span className="text-xs text-white/50">{item.source || t("News")} · {t("Saved")} {activityDate(item.saved_at, language, t)}</span>
                 </li>
               ))}

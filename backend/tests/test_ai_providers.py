@@ -81,6 +81,34 @@ class ProviderTests(unittest.TestCase):
 
         self.assertEqual(candidates[0].model, "CohereLabs/tiny-aya-global")
 
+    def test_rejected_custom_huggingface_model_falls_back_in_streaming(self):
+        os.environ["HF_TOKEN"] = "hf-test-key"
+        os.environ["HF_MODEL"] = "Qwen/Qwen2.5-VL-7B-Instruct"
+        os.environ["AI_PROVIDER_PRIORITY"] = "huggingface,xai"
+        rejected = providers.ProviderFailure(
+            "invalid_request", "Provider rejected the request (HTTP 400).",
+            status_code=400,
+        )
+        config = types.GenerateContentConfig(system_instruction="Be accurate.")
+        with patch.object(providers, "sb", None), patch.object(
+            providers, "generate_stream", side_effect=[
+                rejected, iter(["Fallback article draft."]),
+            ]
+        ) as generate_stream:
+            result = list(ai._generate_content_stream(
+                None,
+                model="unused",
+                contents="Write an article.",
+                config=config,
+                task="article_generation",
+            ))
+
+        self.assertEqual(result, ["Fallback article draft."])
+        self.assertEqual(
+            [call.args[0].model for call in generate_stream.call_args_list],
+            ["Qwen/Qwen2.5-VL-7B-Instruct", "CohereLabs/tiny-aya-global"],
+        )
+
     def test_cooldown_skips_an_unavailable_model(self):
         providers.record_health("xai:text-model", healthy=False, cooldown_seconds=30)
 

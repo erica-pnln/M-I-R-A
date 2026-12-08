@@ -6,6 +6,7 @@ import { getDirectEpisodeUrl } from "@/lib/media";
 import { getMediaSearchScore, getPodcastCategories } from "@/lib/mediaDiscovery";
 import MediaPreview from "@/components/MediaPreview";
 import { MediaDiscoveryCategories, MediaDiscoverySearch } from "@/components/MediaDiscoveryControls";
+import { useLanguage } from "@/components/LanguageProvider";
 
 const PODCAST_CATEGORIES = [
   "All Publishers",
@@ -48,6 +49,7 @@ const PODCAST_CATEGORIES = [
 ];
 
 function PodcastEpisodeCard({ episode }) {
+  const { t } = useLanguage();
   const episodeUrl = getDirectEpisodeUrl(episode.url);
   const categories = getPodcastCategories(episode);
   const content = (
@@ -63,7 +65,7 @@ function PodcastEpisodeCard({ episode }) {
         )}
         {categories.length > 0 && (
           <div className="media-card-categories">
-            {categories.map((category) => <span key={category}>{category}</span>)}
+            {categories.map((category) => <span key={category}>{t(category)}</span>)}
           </div>
         )}
         {episode.description && <p className="mt-2 line-clamp-3 text-xs text-white/60">{episode.description.replace(/<[^>]+>/g, "")}</p>}
@@ -72,8 +74,8 @@ function PodcastEpisodeCard({ episode }) {
           <p className="mt-2 text-xs text-white/45">{Math.round(episode.duration / 60000)} min</p>
         )}
         {episodeUrl ? (
-          <span className="btn mt-4 inline-block !px-4 !py-2 text-xs">Listen to Episode ↗</span>
-        ) : <p className="mt-4 text-xs text-white/50">Episode link unavailable.</p>}
+          <span className="btn mt-4 inline-block !px-4 !py-2 text-xs">{t("Listen to Episode")} ↗</span>
+        ) : <p className="mt-4 text-xs text-white/50">{t("Episode link unavailable.")}</p>}
       </div>
     </>
   );
@@ -88,6 +90,7 @@ function PodcastEpisodeCard({ episode }) {
 }
 
 export default function PodcastPage() {
+  const { t } = useLanguage();
   const [episodes, setEpisodes] = useState([]);
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(true);
@@ -173,26 +176,26 @@ export default function PodcastPage() {
           />
         )}
         <div className="home-hero-copy">
-          <p className="label">Audio journalism</p>
-          <h1 className="font-display">{episodes[0]?.title || "Podcasts"}</h1>
+          <p className="label">{t("Audio journalism")}</p>
+          <h1 className="font-display">{episodes[0]?.title || t("Podcasts")}</h1>
         </div>
         <div className="home-hero-actions">
           <MediaDiscoverySearch
             className="media-discovery-search-hero"
             searchValue={search}
             onSearchChange={setSearch}
-            searchLabel="Search podcast episodes"
-            placeholder="Search episodes, publishers, languages, or topics"
+            searchLabel={t("Search podcast episodes")}
+            placeholder={t("Search episodes, publishers, languages, or topics")}
           />
         </div>
       </header>
-      {error && <p role="status" className="rounded-2xl border border-amber-300/20 bg-amber-300/5 px-4 py-3 text-sm text-white/70">{error}</p>}
+      {error && <p role="status" className="rounded-2xl border border-amber-300/20 bg-amber-300/5 px-4 py-3 text-sm text-white/70">{t(error)}</p>}
       <MediaDiscoveryCategories
         categories={categories}
         selectedCategory={selectedCategory}
         onSelectCategory={setSelectedCategory}
       />
-      {loading ? <p className="home-empty">Loading verified publisher episodes…</p> : filteredEpisodes.length ? (
+      {loading ? <p className="home-empty">{t("Loading verified publisher episodes…")}</p> : filteredEpisodes.length ? (
         <div className="podcast-grid">
           {filteredEpisodes.map((episode) => (
             <PodcastEpisodeCard key={episode.id} episode={episode} />
@@ -201,10 +204,10 @@ export default function PodcastPage() {
       ) : (
         <p className="home-empty" role="status">
           {search.trim()
-            ? `No episodes match “${search.trim()}”. Try different keywords or choose All Publishers.`
+            ? t("No episodes match “{query}”. Try different keywords or choose All Publishers.", { query: search.trim() })
             : selectedCategory === "All Publishers"
-              ? "No publisher episodes are available right now."
-              : `No episodes are currently available in ${selectedCategory}.`}
+              ? t("No publisher episodes are available right now.")
+              : t("No episodes are currently available in {category}.", { category: t(selectedCategory) })}
         </p>
       )}
     </div>

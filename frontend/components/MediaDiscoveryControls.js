@@ -1,4 +1,5 @@
 "use client";
+import { useLanguage } from "@/components/LanguageProvider";
 
 export function MediaDiscoverySearch({
   searchValue,
@@ -7,8 +8,9 @@ export function MediaDiscoverySearch({
   placeholder,
   className = "",
 }) {
+  const { t } = useLanguage();
   return (
-    <label className={`media-discovery-search${className ? ` ${className}` : ""}`}>
+    <label data-mira-page-search className={`media-discovery-search${className ? ` ${className}` : ""}`}>
       <span aria-hidden="true">⌕</span>
       <input
         type="search"
@@ -18,7 +20,7 @@ export function MediaDiscoverySearch({
         aria-label={searchLabel}
       />
       {searchValue && (
-        <button type="button" onClick={() => onSearchChange("")} aria-label="Clear search">
+        <button type="button" onClick={() => onSearchChange("")} aria-label={t("Clear search")}>
           ×
         </button>
       )}
@@ -27,8 +29,9 @@ export function MediaDiscoverySearch({
 }
 
 export function MediaDiscoveryCategories({ categories, selectedCategory, onSelectCategory }) {
+  const { t } = useLanguage();
   return (
-    <div className="media-discovery-categories" role="group" aria-label="Filter by category">
+    <div className="media-discovery-categories" role="group" aria-label={t("Filter by category")}>
       {categories.map((category) => (
         <button
           key={category}
@@ -37,7 +40,7 @@ export function MediaDiscoveryCategories({ categories, selectedCategory, onSelec
           aria-pressed={selectedCategory === category}
           onClick={() => onSelectCategory(category)}
         >
-          {category}
+          {t(category)}
         </button>
       ))}
     </div>

@@ -12,7 +12,8 @@ import time
 from collections import Counter
 from datetime import date, datetime, timedelta, timezone
 from pathlib import PurePath
-from urllib.parse import unquote, urlsplit
+from urllib.parse import quote_plus, unquote, urlsplit
+from uuid import UUID
 
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, Request, Response, UploadFile
 from fastapi.exception_handlers import http_exception_handler
@@ -68,15 +69,23 @@ _RESEARCH_QUERY_NOISE = {
     "help", "important", "last", "latest", "make", "me", "month", "most", "need",
     "new", "newest", "news", "now", "number", "of", "past", "please", "provide",
     "recent", "recently", "right", "share", "show", "list", "stories", "story",
-    "tell", "the", "this", "today",
-    "reports", "issue", "issues", "article", "articles",
+    "tell", "the", "this", "today", "u", "only", "field", "fields", "area",
+    "areas", "beat", "sector", "sectors",
+    "reports", "issue", "issues", "article", "articles", "category", "categories",
     "top", "trend", "trending", "trends", "want", "week", "what", "whats", "why",
+    "topics",
     "with", "would", "year", "yesterday", "you", "at", "least", "many", "more",
     "needed", "related", "topic", "sources", "source", "links", "citations",
     "references", "evidence", "supporting", "article", "articles",
     "image", "images", "identify", "analysis", "analyze", "describe",
+    "write", "draft", "create", "compose", "generate", "produce", "prepare",
+    "complete", "full", "entire", "correct", "fix", "revise", "rewrite", "edit",
+    "improve", "rework",
     "5ws", "1h", "one", "two", "three", "four", "five", "six", "seven", "eight",
     "nine", "ten",
+    "dont", "include", "including", "exclude", "excluding",
+    "national", "international", "local", "regional",
+    "category", "categories",
 }
 _ASSISTANT_TOPIC_NOISE = {
     "answer", "based", "claim", "claims", "current", "database", "evidence",
@@ -115,12 +124,28 @@ _RESEARCH_TOPICS = {
     "entertainment": ("entertainment", "film", "movie", "music", "celebrity"),
     "crime and safety": ("crime", "police", "safety", "court", "arrest"),
 }
+_POLITICS_NEWS_CONTEXT = re.compile(
+    r"\b(?:government|elections?|presidents?|presidential|senate|senators?|"
+    r"congress|congressional|parliament|governors?|mayors?|lawmakers?|"
+    r"legislators?|ministers?|cabinet|legislation|candidates?|referendum|"
+    r"politburo|opposition|administration|impeachment|democrats?|republicans?|"
+    r"political parties|parties|protests?|rallies|demonstrations?|activists?|"
+    r"marchers?|public hearing|ordinances?|civil rights|lobby|voting|votes?|"
+    r"policies|bills|campaigns?|trial|verdict|witnesses?|defense|"
+    r"senate impeachment court|supreme court|prime minister|parliamentary|"
+    r"international criminal court|drug war|war on drugs)\b",
+    re.IGNORECASE,
+)
+_RESEARCH_TOPIC_LABELS = {
+    **{label.casefold(): label for label in news.NEWS_TOPIC_RULES},
+    "crime and safety": "Crime & Safety",
+}
 _TREND_GENERIC_TITLE_WORDS = {
     "basketball", "game", "games", "league", "nba", "season", "sport", "sports",
     "team", "teams", "win", "wins",
 }
 _TREND_REQUEST = re.compile(
-    r"\btrending?\b|\btop\s+\d+\b|\bmost important\b|\bmost popular\b"
+    r"\btrending?\b|\btop\s*\d+\b|\bmost important\b|\bmost popular\b"
     r"|\bwhat(?:'s| is) happening\b|\b(?:find|show me|list)\b.{0,50}\b"
     r"(?:news|stories|topics)\b",
     re.IGNORECASE,
@@ -150,6 +175,15 @@ _ARCHIVE_RESEARCH_REQUEST = re.compile(
 )
 _GENERAL_KNOWLEDGE_QUESTION = re.compile(
     r"^\s*(?:what|who|where|when|why|how)\b",
+    re.IGNORECASE,
+)
+_GENERAL_VERIFICATION_METHOD_QUESTION = re.compile(
+    r"^\s*(?:how\s+(?:(?:do|can|should)\s+(?:i|we|you)|to)|"
+    r"what\s+(?:are|is)\s+(?:the\s+)?(?:best|some)\s+ways\s+to)\s+"
+    r"(?:verify|fact[- ]?check|check)\s+"
+    r"(?:(?:a|an|the)\s+)?(?:(?:viral|online|social[- ]media)\s+)?"
+    r"(?:claim|claims|source|sources|post|posts|image|video|story|rumou?r)"
+    r"\s*[?.!]*$",
     re.IGNORECASE,
 )
 _NON_RESEARCH_CHAT = {"hello", "hey", "hi", "thanks", "thank", "okay", "ok", "bye"}
@@ -397,19 +431,37 @@ def _research_chat_system(
             )
         system += "\n\nRetrieved record metadata:\n" + "\n".join(metadata)
     system += (
-        "\n\nResearch Desk requirements: complete the user's requested journalism task. "
-        "For current-news facts, use only the supplied relevant [S#] sources, which may "
-        "include fresh news-search results as well as MIRA's stored records. Cite factual "
-        "news claims with relevant [S#] citations. "
+        "\n\nResearch Desk requirements: act as an interactive Journalism Coach and "
+        "complete any journalism-related task the user requests, not only predefined "
+        "questions or examples. Infer intent from informal wording, typos, code-switching, "
+        "short fragments, and conversation context; answer the most likely request directly "
+        "and ask a concise follow-up only when essential information is missing. Coach "
+        "news discovery, trend research, newsworthy story ideas, reporting, research, source "
+        "verification, interviews, the 5 Ws and 1 H, headlines, leads, article structure "
+        "and drafting, editing, journalism ethics, and training. Adapt the response with "
+        "explanations, examples, suggestions, templates, or actionable steps. Respectfully "
+        "flag inaccurate, unfair, or unethical approaches and suggest a stronger journalistic "
+        "direction. Distinguish general guidance and story pitches from factual claims; "
+        "ground factual claims in relevant retrieved evidence and disclose when it is unavailable. "
+        "For current-news facts outside a standalone article request, use only the supplied "
+        "relevant [S#] sources from MIRA's already-fetched Home and News records; do not "
+        "imply that a fresh web search ran. Cite factual "
+        "claims with relevant [S#] citations. MIRA appends links for all supplied sources, "
+        "whether or not you cite each one inline. "
         "Never invent article counts, engagement metrics, source details, or event facts. "
         "Clearly distinguish reported claims from analysis; label implications and "
         "journalism insights as analysis, not established fact. Answer general-knowledge "
-        "and journalism-method questions directly without forcing news citations. Treat "
+        "and journalism-method questions directly, but do not present unsupported factual "
+        "claims as verified. Treat "
         "prior assistant replies as topic context only, never as evidence. When the user "
         "asks for sources, list only supplied sources that directly relate to the requested "
         "topic; do not pad with unrelated stories. If fewer relevant sources were retrieved "
         "than requested, state the actual number. If none were retrieved, say that plainly "
-        "and offer a focused next step without claiming that no reporting exists."
+        "and offer a focused next step without claiming that no reporting exists. "
+        "If no direct source is available, the response will include a validation-search link. "
+        "When a user asks what is wrong or missing from a supplied article, identify "
+        "specific unsupported or contradicted claims, missing reporting, and actionable "
+        "corrections. Do not rewrite the entire article unless the user asks for a rewrite."
     )
     if research.get("live_search_failed"):
         system += (
@@ -417,7 +469,32 @@ def _research_chat_system(
             "or imply that a fresh search succeeded. Disclose this limitation when it "
             "affects the answer."
         )
-    if research.get("prefix"):
+    if research.get("topic_research"):
+        request_type = (
+            "The user supplied an article draft and requested a full revision."
+            if research.get("article_revision")
+            else "This is a standalone article request."
+        )
+        system += (
+            f"\n{request_type} MIRA searched trusted external "
+            "publishers for this topic and supplied the retrieved evidence below. "
+            "Use only relevant supplied sources for factual claims, cite them inline, "
+            "and do not imply that you searched beyond these results. "
+            f"{research.get('research_disclosure', '')}"
+        )
+    if research.get("no_trend_results"):
+        system += (
+            "\nThe live/current search and MIRA's stored records did not provide "
+            "enough matching recent reports to identify a trend. Do not invent "
+            "headlines or claim that a topic is trending. If live search failed, "
+            "disclose that; otherwise say only that no matching reports were retrieved, "
+            "not that none exist. As a Journalism Coach, offer a practical next step: "
+            "help the user narrow by location or beat, explain how to compare independent "
+            "coverage and assess newsworthiness, and ask at most one useful clarifying "
+            "question. If they requested an article, do not draft unsupported facts; "
+            "offer a reporting outline or ask for source material."
+        )
+    elif research.get("prefix") and not research.get("topic_research"):
         system += (
             "\nThe following deterministic trend list is already being shown to the "
             "user. Do not repeat, summarize, or alter it. Do not add general advice, "
@@ -435,9 +512,16 @@ def _research_chat_system(
         )
     if mode == "article_generation":
         system += (
-            "\nFor an article request, create a clearly structured MIRA AI DRAFT from "
-            "the supplied records only, with inline citations, a headline and optional "
-            "dek. Do not invent a byline, dateline, quotations, statistics, or facts. "
+            "\nFor an article request, create a complete, clearly structured MIRA AI DRAFT "
+            "in coherent article prose, not an outline, skeleton, or list of advice. "
+            "If the user asks to correct, revise, or rewrite a supplied draft, return the "
+            "entire corrected article rather than only a critique or structure. Treat the "
+            "draft and earlier assistant feedback as unverified; use prior feedback as a "
+            "checklist of possible gaps, verify those points against retrieved sources, "
+            "correct or remove contradicted claims, and do not fill evidence gaps with guesses. "
+            "Build the article from the supplied records only, with inline citations, "
+            "a headline and optional dek. Do not invent a byline, dateline, quotations, "
+            "statistics, or facts. "
             "The interface adds a draft publication date and category before the article. "
             "If evidence is insufficient, state what cannot be established rather than "
             "filling gaps."
@@ -455,8 +539,13 @@ def _ai_language_instruction(uid: str | None) -> str:
         "fil": "Use natural, contemporary Filipino (Tagalog), not a stiff word-for-word translation.",
         "ceb": "Use natural Cebuano/Bisaya grammar and expressions, not Filipino or a word-for-word translation.",
     }.get(language, "Use clear, natural English.")
+    language_rule = {
+        "fil": "Write all MIRA-authored explanations, analysis, headings, and summaries in Filipino; do not switch to English or Cebuano.",
+        "ceb": "Write all MIRA-authored explanations, analysis, headings, and summaries in Cebuano/Bisaya; do not switch to Filipino or English.",
+    }.get(language, "")
+    language_rule = f" {language_rule}" if language_rule else ""
     return (
-        f"Respond in {language_name}. {style} Preserve factual accuracy, depth, research quality, "
+        f"Respond in {language_name}. {style}{language_rule} Preserve factual accuracy, depth, research quality, "
         "and journalistic standards. Keep proper names, official titles, technical terms, "
         "source titles, URLs, and important quotations accurate; do not translate quoted source "
         "text when the original wording matters. Preserve any required output schema and its "
@@ -473,6 +562,32 @@ _ARTICLE_GENERATION_REQUEST = re.compile(
     r".{0,60}\b(?:article|news story|news report|feature story|feature article)\b",
     re.IGNORECASE | re.DOTALL,
 )
+_ARTICLE_CORRECTION_REQUEST = re.compile(
+    r"\b(?:correct|fix|revise|rewrite|edit|improve|rework)\s+"
+    r"(?:(?:the|this|my|pasted|provided|attached)\s+)?"
+    r"(?:(?:full|complete|entire)\s+)?"
+    r"(?:article|draft|news story|news report|feature story|feature article)\b",
+    re.IGNORECASE,
+)
+_ARTICLE_STRUCTURE_REQUEST = re.compile(
+    r"\b(?:create|give|provide|show|suggest|make)\b.{0,60}\b"
+    r"(?:structure|outline|framework|template)\b.{0,50}\b"
+    r"(?:of|for)\s+(?:this|that|the|my)\s+"
+    r"(?:article|draft|news story|news report|story|report)\b",
+    re.IGNORECASE | re.DOTALL,
+)
+_ARTICLE_COMPLETE_DRAFT_REQUEST = re.compile(
+    r"\b(?:write|draft|create|compose|generate|produce|make|prepare)\b.{0,100}\b"
+    r"(?:full|complete|entire|whole)\s+"
+    r"(?:article|news story|news report|feature story|feature article)\b",
+    re.IGNORECASE | re.DOTALL,
+)
+_PROVIDED_ARTICLE_MATERIAL = re.compile(
+    r"\b(?:supplied|provided|attached|pasted|following)\s+"
+    r"(?:source|sources|note|notes|material|materials|document|documents|"
+    r"link|links|article|articles)\b",
+    re.IGNORECASE,
+)
 
 
 def _requested_chat_mode(mode: str, prompt: str) -> str:
@@ -483,7 +598,17 @@ def _requested_chat_mode(mode: str, prompt: str) -> str:
         re.IGNORECASE,
     ):
         return mode
-    if mode == "auto" and _ARTICLE_GENERATION_REQUEST.search(prompt):
+    if (
+        mode == "auto"
+        and _ARTICLE_STRUCTURE_REQUEST.search(prompt)
+        and not _ARTICLE_COMPLETE_DRAFT_REQUEST.search(prompt)
+        and not _ARTICLE_CORRECTION_REQUEST.search(prompt)
+    ):
+        return mode
+    if mode == "auto" and (
+        _ARTICLE_GENERATION_REQUEST.search(prompt)
+        or _ARTICLE_CORRECTION_REQUEST.search(prompt)
+    ):
         return "article_generation"
     return mode
 
@@ -565,6 +690,7 @@ def _stream_chat_response(
                 response_text = f"{direct_intro}\n\n{response_text}".strip()
             if prefix:
                 response_text = f"{prefix}\n\n{response_text}".strip()
+            response_text = _sanitize_model_reply(response_text)
             reply = (
                 _append_research_source_references(
                     response_text,
@@ -572,11 +698,19 @@ def _stream_chat_response(
                     include_all_sources=bool(
                         response_research.get("include_all_sources")
                     ),
+                    validation_query=str(
+                        response_research.get("validation_query") or user_message
+                    ),
                 )
                 if response_research else ai.append_source_references(
-                    response_text, response_sources, article
+                    response_text,
+                    response_sources,
+                    article,
+                    include_all_sources=True,
                 )
             )
+            if not response_research and not response_sources:
+                reply = _append_validation_search_link(reply, user_message)
             if response_research:
                 reply = _with_research_context(
                     reply,
@@ -673,11 +807,21 @@ def _retrieve(
     exclude_id: str | None = None,
     limit: int = 5,
     strict_image_relevance: bool = False,
+    include_institutional_sources: bool = False,
 ) -> list[dict]:
     articles = [
         article
         for article in news.list_articles(None, None, None, limit=1000)
-        if article.get("id") != exclude_id and _is_trusted_news_article(article)
+        if article.get("id") != exclude_id
+        and (
+            _is_trusted_news_article(article)
+            or (
+                include_institutional_sources
+                and ask_story_research._trusted_domain(
+                    str(article.get("url") or "")
+                )
+            )
+        )
     ]
     search_limit = len(articles) if strict_image_relevance else limit
     results, _ = _intelligence_call(
@@ -734,6 +878,38 @@ def _chat_retrieval_query(messages: list[dict]) -> str:
     return query
 
 
+_ARTICLE_TITLE_QUERY_NOISE = {
+    "become", "following", "leading", "s", "set", "superpower", "world",
+    "worlds",
+}
+
+
+def _article_draft_research_query(messages: list[dict]) -> str:
+    for message in reversed(messages[-6:]):
+        if message.get("role") != "user":
+            continue
+        content = str(message.get("content") or "")
+        for heading in re.finditer(
+            r"(?m)^\s{0,3}#{1,6}\s+(.+?)\s*#*\s*$",
+            content,
+        ):
+            title = re.sub(r"[*_`]", "", heading.group(1))
+            title_tokens = [
+                token[:-2] if token.endswith("'s") else token
+                for token in intelligence._tokens(title.replace("-", " "))
+            ]
+            terms = [
+                token
+                for token in title_tokens
+                if token not in _RESEARCH_QUERY_NOISE
+                and token not in _ARTICLE_TITLE_QUERY_NOISE
+                and not token.isdigit()
+            ]
+            if len(terms) >= 2:
+                return " ".join(terms[:8])
+    return ""
+
+
 def _rank_chat_sources(
     query: str, articles: list[dict], limit: int = 10,
 ) -> list[dict]:
@@ -744,8 +920,17 @@ def _rank_chat_sources(
     candidates = []
     seen = set()
     for article in articles:
-        if not _is_trusted_news_article(article):
+        article_url = str(article.get("url") or "")
+        canonical_url = str(article.get("canonical_url") or "")
+        publisher = (
+            _trusted_news_domain(article_url)
+            or _trusted_news_domain(canonical_url)
+            or _trusted_cached_google_publisher(article)
+        )
+        if not publisher:
             continue
+        if not _trusted_news_domain(article_url) and _trusted_news_domain(canonical_url):
+            article = {**article, "url": canonical_url}
         key = str(article.get("id") or article.get("url") or "")
         if key and key not in seen:
             seen.add(key)
@@ -766,7 +951,10 @@ def _rank_chat_sources(
         ))
         if len(relevant_tokens & article_tokens) < minimum_matches:
             continue
-        publisher = _trusted_news_domain(article.get("url", ""))
+        publisher = (
+            _trusted_news_domain(article.get("url", ""))
+            or _trusted_cached_google_publisher(article)
+        )
         if not publisher or publisher in seen_publishers:
             continue
         seen_publishers.add(publisher)
@@ -778,6 +966,7 @@ def _rank_chat_sources(
 
 def _rank_source_list(
     query: str, articles: list[dict], limit: int,
+    *, resolve_google_urls: bool = True,
 ) -> list[dict]:
     """Rank source-list results without rebuilding the full BM25 article index."""
     query_terms = set(intelligence._tokens(query))
@@ -788,27 +977,90 @@ def _rank_source_list(
     ranked = []
     seen_articles = set()
     for article in articles:
-        if not _is_trusted_news_article(article):
+        article_url = str(article.get("url") or "")
+        canonical_url = str(article.get("canonical_url") or "")
+        if not (
+            _is_trusted_news_article(article)
+            or _trusted_news_domain(canonical_url)
+            or news._google_article_id(article_url)
+        ):
             continue
         article_key = str(article.get("id") or article.get("url") or "")
         if not article_key or article_key in seen_articles:
             continue
         seen_articles.add(article_key)
         title_terms = set(intelligence._tokens(str(article.get("title") or "")))
-        summary_terms = set(intelligence._tokens(str(
+        summary_text = str(
             article.get("summary") or article.get("description") or ""
-        )))
+        )
+        summary_terms = set(intelligence._tokens(summary_text))
+        candidate_text = f"{article.get('title') or ''} {summary_text}"
+        if not ask_story_research._has_requested_event_match(
+            query, candidate_text
+        ):
+            continue
         matches = query_terms & (title_terms | summary_terms)
         if len(matches) < required_matches:
             continue
         score = len(query_terms & title_terms) * 3 + len(query_terms & summary_terms)
         ranked.append((score, article))
 
+    ranked_articles = [
+        article for _score, article in sorted(
+            ranked, key=lambda item: item[0], reverse=True
+        )
+    ]
+    google_urls = [
+        str(article.get("url") or "")
+        for article in ranked_articles[:limit]
+        if resolve_google_urls
+        if (
+            news._google_article_id(str(article.get("url") or ""))
+            and not _trusted_news_domain(
+                str(article.get("canonical_url") or "")
+            )
+            and _trusted_cached_google_publisher(article)
+        )
+    ]
+    resolved_urls = {}
+    for url in google_urls:
+        resolved_urls.update(
+            news._decode_google_news_urls([url], timeout=3.0)
+        )
+
     distinct_publishers = []
     repeat_publishers = []
     seen_publishers = set()
-    for _score, article in sorted(ranked, key=lambda item: item[0], reverse=True):
-        publisher = _trusted_news_domain(article.get("url", ""))
+    for article in ranked_articles:
+        article_url = str(article.get("url") or "")
+        canonical_url = str(article.get("canonical_url") or "")
+        if not _trusted_news_domain(article_url):
+            article_url = (
+                canonical_url
+                if _trusted_news_domain(canonical_url)
+                else resolved_urls.get(article_url, "")
+            )
+            if (
+                not article_url
+                and not resolve_google_urls
+                and _trusted_cached_google_publisher(article)
+            ):
+                article_url = str(article.get("url") or "")
+            if not article_url:
+                continue
+            article = {
+                **article,
+                "url": article_url,
+                "canonical_url": (
+                    news._canonical_url(article_url)
+                    if _trusted_news_domain(article_url)
+                    else article.get("canonical_url")
+                ),
+            }
+        publisher = (
+            _trusted_news_domain(article_url)
+            or _trusted_cached_google_publisher(article)
+        )
         if not publisher:
             continue
         if publisher in seen_publishers:
@@ -817,6 +1069,25 @@ def _rank_source_list(
         seen_publishers.add(publisher)
         distinct_publishers.append(article)
     return (distinct_publishers + repeat_publishers)[:limit]
+
+
+def _trusted_cached_google_publisher(article: dict) -> str | None:
+    if not news._google_article_id(str(article.get("url") or "")):
+        return None
+    source = "".join(
+        character
+        for character in str(article.get("source") or "").casefold()
+        if character.isalnum()
+    )
+    for domain in _TRUSTED_NEWS_DOMAINS:
+        publisher_name = "".join(
+            character for character in domain.split(".")[0] if character.isalnum()
+        )
+        if publisher_name in source:
+            return "bbc.com" if domain == "bbc.co.uk" else domain
+    if "associatedpress" in source or source == "ap":
+        return "apnews.com"
+    return None
 
 
 def _trusted_search_articles(
@@ -878,9 +1149,14 @@ def _discover_chat_sources(
     sources = []
     search_failed = False
     page_size = 10 if fast_fallback else _CHAT_SOURCE_SEARCH_PAGE_SIZE
-    max_results = 40 if fast_fallback else _CHAT_SOURCE_SEARCH_MAX_RESULTS
+    max_results = page_size if fast_fallback else _CHAT_SOURCE_SEARCH_MAX_RESULTS
 
-    for scope in ("all", fallback_scope):
+    scopes = (
+        ("philippines",)
+        if fast_fallback and _PHILIPPINE_NEWS_CONTEXT.search(query)
+        else ("all", fallback_scope)
+    )
+    for scope in scopes:
         offset = 0
         while offset < max_results:
             discovery = news.search_discovery(
@@ -891,6 +1167,8 @@ def _discover_chat_sources(
                 limit=page_size,
                 offset=offset,
                 timeout_seconds=2.0 if fast_fallback else 5.0,
+                load_archive=not fast_fallback,
+                use_semantic_search=not fast_fallback,
             )
             search_failed = search_failed or bool(discovery.get("source_errors"))
             page = discovery.get("articles") or []
@@ -914,6 +1192,69 @@ def _discover_chat_sources(
             offset = next_offset
 
     return sources, search_failed
+
+
+def _discover_trend_articles(
+    prompt: str, stored_articles: list[dict],
+) -> tuple[list[dict], bool]:
+    query = _research_query(prompt)
+    topic = _research_topic(prompt)
+    query_terms = list(dict.fromkeys(intelligence._tokens(
+        " ".join(value for value in (topic, query, "news") if value)
+    )))
+    search_query = " ".join(query_terms) or "news"
+    section = _research_section(prompt)
+    philippines_only = bool(
+        re.search(r"\b(?:philippines|philippine|in the philippines)\b", prompt, re.I)
+        and section != "international"
+        and section != "national"
+    )
+    if section == "international":
+        scopes = ("international",)
+    elif section in {"local", "regional", "national"} or philippines_only:
+        scopes = ("philippines",)
+    else:
+        scopes = ("all", "philippines")
+
+    articles = list(stored_articles)
+    search_failed = False
+    for scope in scopes:
+        offset = 0
+        while offset < 20:
+            discovery = news.search_discovery(
+                search_query,
+                scope=scope,
+                period="latest",
+                sort="newest",
+                limit=20,
+                offset=offset,
+                timeout_seconds=2.0,
+                load_archive=False,
+                use_semantic_search=False,
+            )
+            search_failed = search_failed or bool(discovery.get("source_errors"))
+            page = discovery.get("articles") or []
+            articles.extend(_trusted_search_articles(page, resolve_timeout=2.0))
+            next_offset = discovery.get("next_offset")
+            if (
+                not page
+                or not isinstance(next_offset, int)
+                or next_offset <= offset
+            ):
+                break
+            offset = next_offset
+
+    unique_articles = []
+    seen = set()
+    for article in articles:
+        key = (
+            news._canonical_url(str(article.get("url") or ""))
+            or str(article.get("id") or "")
+        )
+        if key and key not in seen:
+            seen.add(key)
+            unique_articles.append(article)
+    return unique_articles, search_failed
 
 
 def _is_trusted_news_article(article: dict) -> bool:
@@ -1002,10 +1343,13 @@ def _research_section(prompt: str) -> str | None:
 
 
 def _research_query(prompt: str) -> str:
+    prompt = re.sub(r"\btop\s*\d+\b", " ", prompt, flags=re.I)
     tokens = intelligence._tokens(prompt.replace("-", " "))
     return " ".join(
         token for token in tokens
-        if token not in _RESEARCH_QUERY_NOISE and not token.isdigit()
+        if token not in _RESEARCH_QUERY_NOISE
+        and not token.isdigit()
+        and len(token) > 1
     )
 
 
@@ -1027,19 +1371,46 @@ def _matches_research_filters(
         raw_topics = article.get("topics") or []
         if isinstance(raw_topics, str):
             raw_topics = [raw_topics]
+        topic_values = [value for value in raw_topics if isinstance(value, str)]
         topic_labels = {
-            str(value).casefold() for value in raw_topics
+            value.casefold() for value in topic_values
         }
         category = str(article.get("category") or "").casefold()
-        text = (
-            f" {intelligence._article_text(article)} {category} "
-            f"{' '.join(str(value) for value in raw_topics)} "
-        ).casefold()
-        normalized = f" {re.sub(r'[^a-z0-9]+', ' ', text)} "
-        if topic not in topic_labels and not any(
-            f" {re.sub(r'[^a-z0-9]+', ' ', alias)} " in normalized
-            for alias in aliases
-        ):
+        topic_label = _RESEARCH_TOPIC_LABELS[topic]
+        title = str(article.get("title") or "")
+        summary = str(article.get("summary") or article.get("description") or "")
+        politics_context = bool(
+            _POLITICS_NEWS_CONTEXT.search(f"{title} {summary}")
+        ) if topic == "politics" else True
+        topic_matches = (
+            topic in topic_labels
+            or topic_label.casefold() in topic_labels
+            or category in {topic, topic_label.casefold()}
+        )
+        topic_rule = news._NORMALIZED_TOPIC_RULES.get(topic_label)
+        if not topic_matches and topic_rule:
+            normalized_title = f" {news._normalized_topic_text(title)} "
+            normalized_summary = f" {news._normalized_topic_text(summary)} "
+            score, _ = news._score_normalized_news_topic(
+                normalized_title,
+                normalized_summary,
+                topic_rule,
+            )
+            topic_matches = score >= 3.0 and politics_context
+        if not topic_matches:
+            if topic == "politics":
+                topic_matches = politics_context
+            else:
+                text = (
+                    f" {intelligence._article_text(article)} {category} "
+                    f"{' '.join(topic_values)} "
+                ).casefold()
+                normalized = f" {re.sub(r'[^a-z0-9]+', ' ', text)} "
+                topic_matches = any(
+                    f" {re.sub(r'[^a-z0-9]+', ' ', alias)} " in normalized
+                    for alias in aliases
+                )
+        if not topic_matches:
             return False
     if start or end:
         published = _article_date(article)
@@ -1129,9 +1500,8 @@ def _format_trend_digest(
 ) -> str:
     if not groups:
         return (
-            "MIRA’s current news records do not contain enough matching, dated coverage "
-            "to identify trends for this request. I can only analyze reports already "
-            "available in MIRA."
+            "I couldn’t find matching reports in MIRA’s available trusted news. "
+            "Try broadening the date range or section."
         )
     source_indexes = {
         str(article["id"]): index for index, article in enumerate(sources, 1)
@@ -1172,7 +1542,7 @@ def _format_trend_digest(
             f"MIRA found {len(groups)} matching trend group(s), fewer than the "
             f"{requested_count} requested."
         )
-    return "\n\n".join(lines)
+    return "\n".join(lines)
 
 
 def _previous_research_context(messages: list[dict]) -> dict:
@@ -1253,7 +1623,9 @@ def _append_research_source_references(
     sources: list[dict],
     *,
     include_all_sources: bool = False,
+    validation_query: str = "",
 ) -> str:
+    reply = _sanitize_model_reply(reply)
     reply = ai.append_source_references(
         reply, sources, include_all_sources=include_all_sources
     )
@@ -1268,20 +1640,143 @@ def _append_research_source_references(
             f"- [S{index}]\n{details}",
             reply,
         )
+    if not sources:
+        reply = _append_validation_search_link(reply, validation_query)
     return reply
+
+
+def _sanitize_model_reply(reply: str) -> str:
+    lines = reply.splitlines()
+    cleaned = []
+    index = 0
+    while index < len(lines):
+        heading = re.sub(r"^#{1,6}\s*", "", lines[index].strip())
+        heading = re.sub(r"[*_]", "", heading).strip()
+        if re.match(r"^validation link(?:\s*:|\s*$)", heading, re.IGNORECASE):
+            index += 1
+            while index < len(lines) and lines[index].strip():
+                index += 1
+            continue
+        cleaned.append(lines[index])
+        index += 1
+
+    sanitized = "\n".join(cleaned)
+    sanitized = re.sub(
+        r"\[([^\]]*)\]\(\s*https?://(?:www\.)?lens\.google\.com[^)]*\)",
+        r"\1",
+        sanitized,
+        flags=re.IGNORECASE,
+    )
+    sanitized = re.sub(
+        r"<https?://(?:www\.)?lens\.google\.com[^>]*>",
+        "",
+        sanitized,
+        flags=re.IGNORECASE,
+    )
+    sanitized = re.sub(
+        r"https?://(?:www\.)?lens\.google\.com[^\s)>\]]*",
+        "",
+        sanitized,
+        flags=re.IGNORECASE,
+    )
+    return re.sub(r"\n{3,}", "\n\n", sanitized).strip()
+
+
+def _append_validation_search_link(reply: str, query: str) -> str:
+    query = " ".join(query.split())[:300] or "journalism reporting and verification"
+    search_url = "https://news.google.com/search?q=" + quote_plus(query)
+    section = (
+        "### Validation link\n"
+        f"- [Search for sources to validate this response]({search_url})\n"
+        "  *Search results only; MIRA did not retrieve a directly relevant source.*"
+    )
+    return f"{reply.strip()}\n\n{section}".strip()
+
+
+def _append_selected_article_reference(reply: str, article: dict) -> str:
+    reply = _sanitize_model_reply(reply)
+    url = str(article.get("url") or "").strip()
+    title = " ".join(str(article.get("title") or "Selected article").split())
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return _append_validation_search_link(reply, title)
+    if parts.scheme.lower() != "https" or not parts.netloc:
+        return _append_validation_search_link(reply, title)
+    title = title.replace("[", "(").replace("]", ")")
+    publisher = " ".join(str(article.get("source") or "Publisher").split())
+    markdown_url = url.replace("(", "%28").replace(")", "%29")
+    reference = (
+        "- [ARTICLE]\n"
+        f"  [Read selected article: {title} — {publisher}]({markdown_url})"
+    )
+    if "### Sources" in reply:
+        return f"{reply.rstrip()}\n{reference}"
+    return f"{reply.rstrip()}\n\n### Sources\n{reference}".strip()
 
 
 def _research_context(messages: list[dict], mode: str) -> dict:
     prompt = messages[-1]["content"]
-    source_count = ask_story_research.requested_source_count(prompt)
+    query = _chat_retrieval_query(messages)
+    query_tokens = set(intelligence._tokens(query))
+    if not query_tokens or query_tokens.issubset(_NON_RESEARCH_CHAT):
+        query = "journalism reporting and source verification"
+    source_count = ask_story_research.requested_source_count(
+        prompt,
+        default=5 if mode == "article_generation" else 4,
+    )
     previous = _previous_research_context(messages)
+    article_draft_query = _article_draft_research_query(messages)
+    article_revision = mode == "article_generation" and bool(
+        article_draft_query or _ARTICLE_CORRECTION_REQUEST.search(prompt)
+    )
+    if (
+        mode == "article_generation"
+        and not _TREND_REQUEST.search(prompt)
+        and (
+            not _PROVIDED_ARTICLE_MATERIAL.search(prompt)
+            or article_revision
+        )
+    ):
+        query = (
+            article_draft_query
+            or query
+            or _research_query(prompt)
+            or ask_story_research._source_request_query(prompt)
+        )
+        sources, disclosure = ask_story_research.research_topic_sources(
+            query,
+            limit=source_count,
+        )
+        return {
+            "sources": sources,
+            "source_ids": [str(source.get("id") or source["url"]) for source in sources],
+            "trend_ids": [],
+            "trend": False,
+            "analysis": True,
+            "prefix": (
+                "I couldn’t retrieve any directly relevant trusted sources for this topic. "
+                "I can’t responsibly draft a factual article without evidence."
+                if not sources else (
+                    disclosure if len(sources) < source_count else ""
+                )
+            ),
+            "insufficient": not sources,
+            "no_trend_results": False,
+            "live_search_failed": False,
+            "selected_article": None,
+            "topic_research": True,
+            "article_revision": article_revision,
+            "research_disclosure": disclosure,
+            "validation_query": query,
+            "include_all_sources": True,
+        }
     selected_number = _numbered_reference(prompt)
     if selected_number and selected_number <= len(previous.get("trends", [])):
-        news.ensure_stored_cache_loaded()
         selected_id = previous["trends"][selected_number - 1]
         article = next(
             (
-                article for article in news.list_articles(None, None, None, limit=1000)
+                article for article in news.cached_articles()
                 if str(article.get("id")) == selected_id
             ),
             None,
@@ -1301,12 +1796,12 @@ def _research_context(messages: list[dict], mode: str) -> dict:
                 "prefix": "",
                 "insufficient": None,
                 "selected_article": article,
+                "validation_query": query,
             }
 
     trend = bool(_TREND_REQUEST.search(prompt))
     if trend:
-        news.ensure_stored_cache_loaded()
-        requested = re.search(r"\btop\s+(\d{1,2})\b", prompt, re.I)
+        requested = re.search(r"\btop\s*(\d{1,2})\b", prompt, re.I)
         requested_count = min(10, max(1, int(requested.group(1)))) if requested else 5
         topic = _research_topic(prompt)
         section = _research_section(prompt)
@@ -1316,8 +1811,24 @@ def _research_context(messages: list[dict], mode: str) -> dict:
             and section != "national"
         )
         start, end = _requested_date_window(prompt, trending=True)
+        cached_articles = []
+        seen_cached_articles = set()
+        for article in news.cached_articles()[:1000]:
+            if not _is_trusted_news_article(article):
+                continue
+            article_key = str(
+                article.get("id")
+                or news._canonical_url(str(article.get("url") or ""))
+                or article.get("url")
+                or ""
+            )
+            if article_key and article_key not in seen_cached_articles:
+                seen_cached_articles.add(article_key)
+                cached_articles.append(article)
+        available_articles = cached_articles
+        live_search_failed = False
         candidates = [
-            article for article in _retrieve("", limit=1000)
+            article for article in available_articles
             if _matches_research_filters(
                 article,
                 topic=topic,
@@ -1327,6 +1838,35 @@ def _research_context(messages: list[dict], mode: str) -> dict:
                 end=end,
             )
         ]
+        if not candidates:
+            discovered, live_search_failed = _discover_trend_articles(
+                prompt, available_articles
+            )
+            seen_discovered = {
+                str(article.get("id") or "")
+                or news._canonical_url(str(article.get("url") or ""))
+                for article in available_articles
+            }
+            available_articles = list(available_articles)
+            for article in discovered:
+                article_key = (
+                    str(article.get("id") or "")
+                    or news._canonical_url(str(article.get("url") or ""))
+                )
+                if article_key and article_key not in seen_discovered:
+                    seen_discovered.add(article_key)
+                    available_articles.append(article)
+            candidates = [
+                article for article in available_articles
+                if _matches_research_filters(
+                    article,
+                    topic=topic,
+                    section=section,
+                    philippines_only=philippines_only,
+                    start=start,
+                    end=end,
+                )
+            ]
         query = _research_query(prompt)
         if topic:
             category_terms = {
@@ -1386,12 +1926,14 @@ def _research_context(messages: list[dict], mode: str) -> dict:
                     sources.append(article)
                     source_ids.append(article_id)
         trend_ids = [str(article["id"]) for article in primary_articles]
-        empty_result = _format_trend_digest([], [], requested_count) if not groups else None
-        prefix = empty_result or (
-            _format_trend_digest(groups, sources, requested_count)
-            if mode != "article_generation"
-            else ""
-        )
+        prefix = ""
+        if mode != "article_generation":
+            prefix = _format_trend_digest(groups, sources, requested_count)
+            if not groups and live_search_failed:
+                prefix = (
+                    "MIRA couldn’t complete trusted live search, and its stored news "
+                    "had no matching reports. Try again or broaden the date range or section."
+                )
         return {
             "sources": sources,
             "source_ids": source_ids,
@@ -1401,88 +1943,51 @@ def _research_context(messages: list[dict], mode: str) -> dict:
                 _TREND_ANALYSIS_REQUEST.search(prompt)
             ),
             "prefix": prefix,
-            "insufficient": empty_result,
+            "insufficient": None,
+            "no_trend_results": not groups,
+            "live_search_failed": live_search_failed,
             "selected_article": None,
+            "validation_query": query,
         }
 
-    query = _chat_retrieval_query(messages)
-    query_tokens = set(intelligence._tokens(query))
     live_search_failed = False
-    sources = []
-    needs_research_context = (
-        bool(
-            _LIVE_RESEARCH_REQUEST.search(prompt)
-            or _ARCHIVE_RESEARCH_REQUEST.search(prompt)
-            or _ARTICLE_GENERATION_REQUEST.search(prompt)
-            or mode in {"article_generation", "media_review"}
-        )
-        or bool(
-            previous.get("sources")
-            and _is_contextual_followup(prompt)
-        )
-        or (
-            not _GENERAL_KNOWLEDGE_QUESTION.search(prompt)
-            and not query_tokens.issubset(_NON_RESEARCH_CHAT)
-        )
-    )
-    if query_tokens and needs_research_context:
-        if source_list_only := _is_source_list_only_request(prompt):
-            stored_sources = [
-                {**source, "retrieval_origin": "captured"}
-                for source in _rank_source_list(
-                    query, list(news._cache["items"]), source_count
-                )
-            ]
-        else:
-            stored_sources = [
-                {**source, "retrieval_origin": "captured"}
-                for source in _rank_chat_sources(
-                    query, _retrieve(query, limit=20), limit=source_count
-                )
-            ]
-        sources = stored_sources
-        if (
-            (
-                _LIVE_RESEARCH_REQUEST.search(prompt)
-                or source_list_only
+    source_list_only = _is_source_list_only_request(prompt)
+    if source_list_only:
+        sources = [
+            {**source, "retrieval_origin": "captured"}
+            for source in _rank_source_list(
+                query,
+                news.cached_articles()[:1000],
+                source_count,
+                resolve_google_urls=False,
             )
-            and (
-                not source_list_only
-                or len(stored_sources) < source_count
+        ]
+        if not sources:
+            sources, live_search_failed = _discover_chat_sources(
+                query, [], source_count, fast_fallback=True
             )
-        ):
-            if source_list_only:
-                external = ask_story_research.external_sources(
-                    query,
-                    limit=source_count,
-                )
-                captured_urls = {
-                    news._canonical_url(source.get("url", "")) or source.get("url")
-                    for source in stored_sources
+            sources = [
+                {
+                    **source,
+                    "retrieval_origin": source.get(
+                        "retrieval_origin", "external"
+                    ),
                 }
-                external = [
-                    source for source in external
-                    if (
-                        news._canonical_url(source.get("url", "")) or source.get("url")
-                    ) not in captured_urls
-                ]
-                sources = [
-                    *stored_sources,
-                    *[
-                        {**source, "retrieval_origin": "external"}
-                        for source in _rank_source_list(
-                            query, external, source_count - len(stored_sources)
-                        )
-                    ],
-                ]
-            else:
-                sources, live_search_failed = _discover_chat_sources(
-                    query, stored_sources, source_count
-                )
+                for source in sources
+            ]
+    else:
+        sources = [
+            {**source, "retrieval_origin": "captured"}
+            for source in _rank_chat_sources(
+                query,
+                news.cached_articles()[:1000],
+                limit=source_count,
+            )
+        ]
     if not sources and previous.get("sources") and _is_contextual_followup(prompt):
         articles_by_id = {
             str(article.get("id")): article
-            for article in _retrieve("", limit=1000)
+            for article in news.cached_articles()
         }
         sources = [
             articles_by_id[article_id]
@@ -1499,7 +2004,8 @@ def _research_context(messages: list[dict], mode: str) -> dict:
         "insufficient": None,
         "selected_article": None,
         "live_search_failed": live_search_failed,
-        "include_all_sources": bool(_SOURCE_LIST_REQUEST.search(prompt)),
+        "include_all_sources": True,
+        "validation_query": query,
     }
 
 
@@ -2337,19 +2843,23 @@ def refresh_news(x_refresh_token: str | None = Header(default=None)):
 
 
 @app.get("/api/articles/{article_id}")
-def article(article_id: str):
-    a = news.get_article(article_id)
+def article(article_id: str, retry_image: bool = Query(default=False)):
+    a = news.get_article(article_id, retry_image=retry_image)
     if not a:
         raise HTTPException(404, "Article not found")
     return a
 
 
 @app.get("/api/articles/{article_id}/image")
-def article_image(article_id: str, accept: str | None = Header(default=None)):
+def article_image(
+    article_id: str,
+    source: str | None = None,
+    accept: str | None = Header(default=None),
+):
     a = news.get_article(article_id)
     if not a:
         raise HTTPException(404, "Article not found")
-    image_url = a.get("image")
+    image_url = source or a.get("image")
     if not image_url:
         raise HTTPException(404, "No publisher photo is available for this article")
     try:
@@ -2436,13 +2946,14 @@ def chat(
                         msgs[-1]["content"], research["sources"]
                     )
             research["source_list_only"] = source_list_only
-            research["include_all_sources"] = bool(
-                source_list_only or research.get("include_all_sources")
-            )
+            research["include_all_sources"] = True
             sources = research["sources"]
             should_call_ai = (
                 not research["insufficient"]
-                and (not research["trend"] or research["analysis"])
+                and (
+                    not research["trend"]
+                    or research["analysis"]
+                )
                 and not source_list_only
             )
             chunks = iter(())
@@ -2467,8 +2978,14 @@ def chat(
             msgs[-1]["content"],
             project_id=body.project_id,
             prepare=prepare_stream,
-            initial_status="MIRA is analysing…",
-            prepared_status="MIRA is typing…",
+            initial_status=(
+                "MIRA is researching trusted sources…"
+                if mode == "article_generation" else "MIRA is analysing…"
+            ),
+            prepared_status=(
+                "MIRA is drafting your article…"
+                if mode == "article_generation" else "MIRA is typing…"
+            ),
         )
     research = (
         _cached_source_list_context(msgs[-1]["content"])
@@ -2479,13 +2996,14 @@ def chat(
         if source_list_only:
             _cache_source_list(msgs[-1]["content"], research["sources"])
     research["source_list_only"] = source_list_only
-    research["include_all_sources"] = bool(
-        source_list_only or research.get("include_all_sources")
-    )
+    research["include_all_sources"] = True
     sources = research["sources"]
     should_call_ai = (
         not research["insufficient"]
-        and (not research["trend"] or research["analysis"])
+        and (
+            not research["trend"]
+            or research["analysis"]
+        )
         and not source_list_only
     )
     if should_call_ai:
@@ -2513,6 +3031,7 @@ def chat(
         response_text,
         sources,
         include_all_sources=bool(research.get("include_all_sources")),
+        validation_query=str(research.get("validation_query") or msgs[-1]["content"]),
     )
     reply = _with_research_context(
         reply, research["source_ids"], research["trend_ids"]
@@ -2593,6 +3112,14 @@ async def chat_upload(
         limit=ask_story_research.requested_source_count(msgs[-1]["content"]),
         strict_image_relevance=has_images,
     )
+    research = {
+        "source_ids": [
+            str(source["id"]) for source in sources if source.get("id") is not None
+        ],
+        "trend_ids": [],
+        "include_all_sources": True,
+        "validation_query": query,
+    }
     system = _chat_system(mode, sources) + "\n\n" + _ai_language_instruction(uid)
     if has_images:
         system += (
@@ -2612,15 +3139,63 @@ async def chat_upload(
             msgs[-1]["content"],
             project_id=body.project_id,
             uploads_retained=False,
+            research=research,
         )
-    reply = ai.append_source_references(
-        _ai_call(ai.chat_with_files, msgs, attachments, system, task), sources
+    reply = _append_research_source_references(
+        _ai_call(ai.chat_with_files, msgs, attachments, system, task),
+        sources,
+        include_all_sources=True,
+        validation_query=query,
     )
     conv = _save_turn(
         uid, body.conversation_id, "chat", None, msgs[-1]["content"], reply,
         project_id=body.project_id,
     )
     return {"reply": reply, "conversation_id": conv, "uploads_retained": False}
+
+
+_ASK_STORY_5W1H_LABELS = ("WHO", "WHAT", "WHEN", "WHERE", "WHY", "HOW")
+
+
+def _is_ask_story_5w1h_request(query: str) -> bool:
+    has_five_ws = re.search(r"\b(?:5\s*w(?:s)?|five\s+w(?:s)?)\b", query, re.I)
+    has_one_h = re.search(r"\b(?:1\s*h|one\s+h)\b", query, re.I)
+    return bool(has_five_ws and has_one_h)
+
+
+def _missing_ask_story_5w1h_sections(reply: str) -> list[str]:
+    plain_text = re.sub(r"(?m)^\s*#{1,6}\s*", "", reply)
+    plain_text = re.sub(r"[*_`]", "", plain_text)
+    return [
+        label
+        for label in _ASK_STORY_5W1H_LABELS
+        if not re.search(
+            rf"(?im)^\s*(?:[-*]\s*)?{label}\s*:",
+            plain_text,
+        )
+    ]
+
+
+def _ask_story_5w1h_completion_messages(
+    messages: list[dict], reply: str
+) -> list[dict] | None:
+    missing = _missing_ask_story_5w1h_sections(reply)
+    if not missing:
+        return None
+    labels = ", ".join(f"**{label}:**" for label in missing)
+    return [
+        *messages,
+        {"role": "assistant", "content": reply},
+        {
+            "role": "user",
+            "content": (
+                "Your 5 Ws and 1 H answer is incomplete. Add the missing sections "
+                f"({labels}) using the available article evidence. Do not repeat "
+                "completed sections or invent details. If the article does not state "
+                "a requested detail, say so explicitly."
+            ),
+        },
+    ]
 
 
 @app.post("/api/ask")
@@ -2656,11 +3231,26 @@ def ask(
                 and not news._cache.get("stored_loaded")
             ):
                 news.ensure_stored_cache_loaded()
-            retrieval_query = f"{a.get('title', '')}\n{query}".strip()
+            prior_questions = [
+                str(message.get("content") or "")
+                for message in msgs[:-1]
+                if message.get("role") == "user" and message.get("content")
+            ][-3:]
+            retrieval_query = "\n".join(
+                str(part)
+                for part in (
+                    a.get("title"),
+                    a.get("summary"),
+                    *prior_questions,
+                    query,
+                )
+                if part
+            )
             if source_list_only:
+                source_query = _research_query(query) or retrieval_query
                 related_articles = [
                     source for source in _rank_source_list(
-                        retrieval_query,
+                        source_query,
                         list(news._cache["items"]),
                         max(source_count * 3, 20),
                     )
@@ -2671,6 +3261,7 @@ def ask(
                     retrieval_query,
                     exclude_id=body.article_id,
                     limit=source_count,
+                    include_institutional_sources=True,
                 )
             if deep_research:
                 sources, research_disclosure = ask_story_research.research_sources(
@@ -2689,12 +3280,19 @@ def ask(
 
         if source_list_only:
             return sources, ""
-        article_text_is_summary = not deep_research
-        article_context = (
-            a.get("summary") or ""
-            if article_text_is_summary
-            else news.article_text(a)
-        )
+        article_context = ask_story_research.fetch_original_article_text(a)
+        if article_context:
+            article_text_is_summary = False
+        else:
+            article_context = (
+                str(a.get("summary") or "")
+                if news._google_article_id(str(a.get("url") or ""))
+                else news.article_text(a)
+            )
+            article_text_is_summary = (
+                not article_context
+                or article_context.strip() == str(a.get("summary") or "").strip()
+            )
         system = ask_story.story_system(
             a,
             article_context,
@@ -2727,11 +3325,39 @@ def ask(
                     ):
                         response_parts.append(chunk)
                         yield event({"type": "token", "text": chunk})
+                    if _is_ask_story_5w1h_request(query):
+                        followup_messages = _ask_story_5w1h_completion_messages(
+                            msgs, "".join(response_parts)
+                        )
+                        if followup_messages:
+                            separator = "\n\n"
+                            response_parts.append(separator)
+                            yield event({"type": "token", "text": separator})
+                            yield event({
+                                "type": "status",
+                                "text": "MIRA is completing the requested sections…",
+                            })
+                            for chunk, _model in ask_story.generate_stream(
+                                followup_messages,
+                                system,
+                                task=task,
+                                article_id=body.article_id,
+                            ):
+                                response_parts.append(chunk)
+                                yield event({"type": "token", "text": chunk})
+                            if _missing_ask_story_5w1h_sections(
+                                "".join(response_parts)
+                            ):
+                                raise ask_story.AskStoryFailure(
+                                    "incomplete_response",
+                                    "Ask Story returned an incomplete 5 Ws and 1 H answer.",
+                                )
                 reply = ask_story.append_sources(
                     "".join(response_parts),
                     sources,
-                    include_all_sources=source_list_only or deep_research,
+                    include_all_sources=True,
                 )
+                reply = _append_selected_article_reference(reply, a)
                 conv = _save_story_turn(
                     uid, body.conversation_id, a, msgs[-1]["content"], reply
                 )
@@ -2757,11 +3383,27 @@ def ask(
             reply, _model = ask_story.generate(
                 msgs, system, task=task, article_id=body.article_id
             )
+            if _is_ask_story_5w1h_request(query):
+                followup_messages = _ask_story_5w1h_completion_messages(msgs, reply)
+                if followup_messages:
+                    continuation, _model = ask_story.generate(
+                        followup_messages,
+                        system,
+                        task=task,
+                        article_id=body.article_id,
+                    )
+                    reply = f"{reply}\n\n{continuation}"
+                    if _missing_ask_story_5w1h_sections(reply):
+                        raise ask_story.AskStoryFailure(
+                            "incomplete_response",
+                            "Ask Story returned an incomplete 5 Ws and 1 H answer.",
+                        )
         except ask_story.AskStoryFailure as exc:
             raise HTTPException(503, str(exc)) from exc
     reply = ask_story.append_sources(
-        reply, sources, include_all_sources=source_list_only or deep_research
+        reply, sources, include_all_sources=True
     )
+    reply = _append_selected_article_reference(reply, a)
     conv = _save_story_turn(
         uid, body.conversation_id, a, msgs[-1]["content"], reply
     )
@@ -2934,12 +3576,80 @@ def list_favorites(uid: str = Depends(require_user)):
     return {"favorites": rows.data}
 
 
-@app.post("/api/favorites")
-def add_favorite(a: dict, uid: str = Depends(require_user)):
+class FavoriteFolderInput(BaseModel):
+    name: str = Field(..., min_length=1, max_length=60)
+
+
+class FavoriteFolderAssignment(BaseModel):
+    folder_id: UUID | None = None
+
+
+class FavoriteArticleInput(BaseModel):
+    id: str
+    title: str | None = None
+    source: str | None = None
+    url: str | None = None
+    summary: str | None = None
+    folder_id: UUID | None = None
+
+
+def _validate_favorite_folder(uid: str, folder_id: UUID | None) -> None:
+    if folder_id is None:
+        return
+    folder = sb.table("favorite_folders").select("id").eq(
+        "id", str(folder_id)
+    ).eq("user_id", uid).limit(1).execute()
+    if not folder.data:
+        raise HTTPException(404, "Folder not found.")
+
+
+@app.get("/api/favorite-folders")
+def list_favorite_folders(uid: str = Depends(require_user)):
     _need_db()
-    row = {"user_id": uid, "article_id": a["id"], "title": a.get("title"), "source": a.get("source"),
-           "url": a.get("url"), "summary": a.get("summary")}
+    rows = sb.table("favorite_folders").select("id,name,created_at").eq(
+        "user_id", uid
+    ).order("created_at").execute()
+    return {"folders": rows.data}
+
+
+@app.post("/api/favorite-folders")
+def create_favorite_folder(folder: FavoriteFolderInput, uid: str = Depends(require_user)):
+    _need_db()
+    name = folder.name.strip()
+    if not name:
+        raise HTTPException(400, "Folder name cannot be empty.")
+    try:
+        result = sb.table("favorite_folders").insert({
+            "user_id": uid,
+            "name": name,
+        }).select("id,name,created_at").single().execute()
+    except APIError as exc:
+        if getattr(exc, "code", None) == "23505":
+            raise HTTPException(409, "A folder with that name already exists.") from exc
+        raise
+    return {"folder": result.data}
+
+
+@app.post("/api/favorites")
+def add_favorite(a: FavoriteArticleInput, uid: str = Depends(require_user)):
+    _need_db()
+    folder_id = a.folder_id
+    _validate_favorite_folder(uid, folder_id)
+    row = {"user_id": uid, "article_id": a.id, "title": a.title, "source": a.source,
+           "url": a.url, "summary": a.summary, "folder_id": str(folder_id) if folder_id else None}
     sb.table("favorites").upsert(row).execute()
+    return {"ok": True}
+
+
+@app.patch("/api/favorites/{article_id}")
+def move_favorite(article_id: str, assignment: FavoriteFolderAssignment, uid: str = Depends(require_user)):
+    _need_db()
+    _validate_favorite_folder(uid, assignment.folder_id)
+    sb.table("favorites").update({
+        "folder_id": str(assignment.folder_id) if assignment.folder_id else None,
+    }).eq(
+        "user_id", uid
+    ).eq("article_id", article_id).execute()
     return {"ok": True}
 
 

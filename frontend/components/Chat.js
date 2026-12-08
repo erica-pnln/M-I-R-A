@@ -48,6 +48,7 @@ const TRUSTED_IMAGE_HOSTS = [
   "ph.usembassy.gov",
   "dzrh-bucket.s3.ap-southeast-1.amazonaws.com",
 ];
+const EMPTY_MESSAGES = [];
 
 function isTrustedImageUrl(value) {
   try {
@@ -277,7 +278,7 @@ function FormattedMessage({ content, messageIndex, compactSourceCards, t }) {
       list[list.length - 1] += `\n${line.trim()}`;
     } else if (!line.trim()) {
       flushParagraph();
-      flushList();
+      if (listType !== "ordered") flushList();
     } else {
       flushList();
       paragraph.push(line);
@@ -302,10 +303,12 @@ export default function Chat({
   suggestions = [],
   placeholder,
   initialConversationId = null,
-  initialMessages = [],
+  initialMessages = EMPTY_MESSAGES,
+  storageKey = null,
   projectId = null,
   enableAttachments = false,
   onConversationUpdate,
+  onMessagesChange,
   fill = false,
 }) {
   const { t } = useLanguage();
@@ -317,8 +320,52 @@ export default function Chat({
   const [files, setFiles] = useState([]);
   const box = useRef(null);
   const fileInput = useRef(null);
+  const [restoredStorageKey, setRestoredStorageKey] = useState(null);
 
   useEffect(() => { box.current?.scrollTo(0, box.current.scrollHeight); }, [msgs, busy]);
+  useEffect(() => { onMessagesChange?.(msgs); }, [msgs, onMessagesChange]);
+  useEffect(() => {
+    if (!storageKey) return;
+
+    let saved = null;
+    try {
+      saved = JSON.parse(window.sessionStorage.getItem(storageKey) || "null");
+    } catch (error) {
+      console.warn("Could not restore this Ask Story conversation from this browser session.", error);
+    }
+
+    if (saved && typeof saved === "object" && Array.isArray(saved.messages)) {
+      const restoredMessages = saved.messages.filter((message) => (
+        message
+        && (message.role === "user" || message.role === "assistant")
+        && typeof message.content === "string"
+      ));
+      if (restoredMessages.length !== saved.messages.length) {
+        console.warn("Some invalid messages were skipped while restoring this Ask Story conversation.");
+      }
+      setMsgs(restoredMessages);
+      setConv(typeof saved.conversationId === "string" ? saved.conversationId : null);
+    } else {
+      if (saved !== null) {
+        console.warn("The saved Ask Story conversation has an invalid format and was ignored.");
+      }
+      setMsgs(initialMessages);
+      setConv(initialConversationId);
+    }
+    setRestoredStorageKey(storageKey);
+  }, [initialConversationId, initialMessages, storageKey]);
+
+  useEffect(() => {
+    if (!storageKey || restoredStorageKey !== storageKey) return;
+    try {
+      window.sessionStorage.setItem(storageKey, JSON.stringify({
+        conversationId: conv,
+        messages: msgs.map(({ role, content }) => ({ role, content })),
+      }));
+    } catch (error) {
+      console.warn("Could not save this Ask Story conversation to this browser session.", error);
+    }
+  }, [conv, msgs, restoredStorageKey, storageKey]);
 
   async function send(text) {
     const attachedFiles = files;
@@ -376,7 +423,7 @@ export default function Chat({
       });
       setConv(res.conversation_id);
       setMsgs([...next, { role: "assistant", content: res.reply }]);
-      onConversationUpdate?.(res.conversation_id);
+      onConversationUpdate?.(res.conversation_id, next.find((message) => message.role === "user")?.content);
     } catch (e) {
       const raw = e.message || "The assistant could not respond.";
       const friendly = /timed out|timeout/i.test(raw)
@@ -393,18 +440,18 @@ export default function Chat({
   }
 
   return (
-    <div className={fill ? "flex min-h-0 flex-1 flex-col" : ""}>
+    <div className={`research-chat-panel ${msgs.length ? "has-messages" : ""} ${fill ? "flex min-h-0 flex-1 flex-col" : ""}`}>
       {suggestions.length > 0 && (
-        <div className="mb-3 flex flex-wrap gap-2">
+        <div className="research-chat-suggestions mb-3 flex flex-wrap gap-2">
           {suggestions.map((s) => (
             <button key={s} onClick={() => send(s)} disabled={busy} className="rounded-full border border-white/20 bg-white/[.06] px-3 py-1.5 text-left text-xs leading-snug hover:border-mira-blue-light disabled:opacity-50">{s}</button>
           ))}
         </div>
       )}
-      <div ref={box} aria-busy={busy} className={`mb-3 flex flex-col gap-2.5 overflow-y-auto ${fill ? "min-h-0 flex-1" : "max-h-96 min-h-[120px]"}`}>
-        {msgs.length === 0 && <div className="max-w-[90%] rounded-2xl border border-white/15 bg-white/[.06] px-4 py-2.5 text-sm">{intro}</div>}
+      <div ref={box} aria-busy={busy} className={`research-chat-messages mb-3 flex flex-col gap-2.5 overflow-y-auto ${fill ? "min-h-0 flex-1" : "max-h-96 min-h-[120px]"}`}>
+        {msgs.length === 0 && <div className="research-chat-message max-w-[90%] rounded-2xl border border-white/15 bg-white/[.06] px-4 py-2.5 text-sm">{intro}</div>}
         {msgs.map((m, i) => (
-          <div key={i} className={`max-w-[90%] whitespace-pre-wrap rounded-2xl px-4 py-2.5 text-sm ${m.role === "user"
+          <div key={i} className={`research-chat-message max-w-[90%] whitespace-pre-wrap rounded-2xl px-4 py-2.5 ${endpoint === "/api/ask" && m.role === "assistant" ? "text-[15px] leading-7 sm:text-base" : "text-sm"} ${m.role === "user"
             ? "self-end border border-white/20 bg-mira-blue/40"
             : "self-start border border-white/15 bg-white/[.06]"}`}>
             {m.role === "assistant"
@@ -432,7 +479,7 @@ export default function Chat({
           <div
             role="status"
             aria-live="polite"
-            className="self-start max-w-[90%] animate-pulse rounded-2xl border border-white/15 bg-white/[.06] px-4 py-2.5 text-sm text-white/75"
+            className="research-chat-message self-start max-w-[90%] animate-pulse rounded-2xl border border-white/15 bg-white/[.06] px-4 py-2.5 text-sm text-white/75"
           >
             {progress || t("MIRA is analysing…")}
           </div>
@@ -462,7 +509,7 @@ export default function Chat({
           </div>
         )
       )}
-      <div className="flex items-end gap-2">
+      <div className="research-chat-composer flex items-end gap-2">
         {enableAttachments && (
           <>
             <input
@@ -486,7 +533,8 @@ export default function Chat({
           </>
         )}
         <textarea
-          className="input min-h-11 flex-1 resize-y"
+          data-mira-page-search
+          className="research-chat-input input min-h-11 flex-1 resize-y"
           rows={2}
           value={input}
           placeholder={placeholder}

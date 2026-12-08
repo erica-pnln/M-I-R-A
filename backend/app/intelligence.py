@@ -365,6 +365,11 @@ def _encode_articles(articles: list[dict]):
     ]
     keys = [(str(article["id"]), content_hash) for article, content_hash in zip(articles, hashes)]
     with _embedding_lock:
+        vectors_by_key = {
+            key: _embedding_cache[key]
+            for key in keys
+            if key in _embedding_cache
+        }
         for key in keys:
             if key in _embedding_cache:
                 _embedding_cache.move_to_end(key)
@@ -372,13 +377,15 @@ def _encode_articles(articles: list[dict]):
         if missing_indices:
             vectors = _encode([_article_text(articles[i]) for i in missing_indices])
             for index, vector in zip(missing_indices, vectors):
-                _embedding_cache[keys[index]] = vector
-                _embedding_cache.move_to_end(keys[index])
+                key = keys[index]
+                vectors_by_key[key] = vector
+                _embedding_cache[key] = vector
+                _embedding_cache.move_to_end(key)
                 while len(_embedding_cache) > 2000:
                     _embedding_cache.popitem(last=False)
         import numpy as np
 
-        matrix = np.asarray([_embedding_cache[key] for key in keys])
+        matrix = np.asarray([vectors_by_key[key] for key in keys])
     return matrix, hashes
 
 

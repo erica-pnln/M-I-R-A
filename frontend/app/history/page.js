@@ -69,7 +69,7 @@ export default function HistoryPage() {
             {t("Reading conversations")} <span className="ml-1 text-white/70">({conversations.length})</span>
           </button>
         </div>
-        <label className="mx-auto block w-full max-w-xl">
+        <label data-mira-page-search className="mx-auto block w-full max-w-xl">
           <span className="sr-only">{t("Search this section")}</span>
           <input
             type="search"
@@ -89,7 +89,7 @@ export default function HistoryPage() {
           </div>
           {filteredHistory.length ? <div className="history-grid">
             {filteredHistory.map((item) => (
-              <Link key={item.id || item.article_id} href={`/story/${item.article_id}`} className="history-card">
+              <Link key={item.id || item.article_id} href={`/story?id=${encodeURIComponent(item.article_id)}`} className="history-card">
                 <span className="flex justify-between gap-2 text-xs text-mira-blue-light">
                   <span>{item.source || "MIRA"}</span><time className="text-white/45">{dateLabel(item.viewed_at)}</time>
                 </span>
@@ -107,7 +107,7 @@ export default function HistoryPage() {
           </div>
           {filteredConversations.length ? <div className="history-grid">
             {filteredConversations.map((item) => (
-              <Link key={item.id} href={item.kind === "story" ? "/ask-story/history" : "/chat"} className="history-card">
+              <Link key={item.id} href={item.kind === "story" ? "/ask-story/history" : `/chat?conversation=${encodeURIComponent(item.id)}`} className="history-card">
                 <span className="flex justify-between gap-2 text-xs text-mira-blue-light">
                   <span>{item.kind === "story" ? t("Story conversation") : t("AI chat")}</span>
                   <time className="text-white/45">{dateLabel(item.created_at)}</time>

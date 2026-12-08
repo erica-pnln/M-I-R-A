@@ -4,10 +4,326 @@ import time
 import unittest
 from unittest.mock import call, patch
 
+from fastapi.responses import StreamingResponse
+
 from app import ask_story, ask_story_research, main
 
 
+def _streaming_response(response: object) -> StreamingResponse:
+    if not isinstance(response, StreamingResponse):
+        raise AssertionError("Expected a StreamingResponse")
+    return response
+
+
+def _decode_stream_chunk(chunk: object) -> str:
+    if isinstance(chunk, bytes):
+        return chunk.decode("utf-8")
+    if isinstance(chunk, memoryview):
+        return chunk.tobytes().decode("utf-8")
+    if isinstance(chunk, str):
+        return chunk
+    raise AssertionError("Unexpected streaming chunk type")
+
+
+async def _collect_streaming_response(response: object) -> list[str]:
+    streaming = _streaming_response(response)
+    return [
+        _decode_stream_chunk(chunk)
+        async for chunk in streaming.body_iterator
+    ]
+
+
+def _ask_result(result: object) -> dict:
+    if not isinstance(result, dict):
+        raise AssertionError("Expected an Ask Story JSON response")
+    return result
+
+
 class AskStoryResearchTests(unittest.TestCase):
+    def test_topic_research_retrieves_text_and_discloses_source_shortfall(self):
+        source = {
+            "id": "pax-source",
+            "title": "Pax Silica policy update",
+            "source": "Reuters",
+            "url": "https://www.reuters.com/world/pax-silica",
+            "summary": "A report on the initiative.",
+        }
+        with (
+            patch.object(
+                ask_story_research,
+                "external_sources",
+                return_value=[source],
+            ) as search,
+            patch.object(
+                ask_story_research,
+                "_fetch_article_text",
+                return_value="Full report text",
+            ) as fetch,
+        ):
+            sources, disclosure = ask_story_research.research_topic_sources(
+                "Pax Silica Philippines",
+                limit=5,
+            )
+
+        search.assert_called_once_with("Pax Silica Philippines", limit=5)
+        fetch.assert_called_once_with(source)
+        self.assertEqual(sources[0]["article_text"], "Full report text")
+        self.assertEqual(sources[0]["evidence"], "Full report text")
+        self.assertIn("only 1 distinct", disclosure)
+        self.assertIn("do not claim that 5 sources were reviewed", disclosure)
+
+    def test_topic_research_fetches_full_text_for_at_most_two_sparse_excerpts(self):
+        sources = [
+            {
+                "id": f"pax-{index}",
+                "url": f"https://publisher{index}.example/pax-silica",
+                "summary": f"Short excerpt {index}.",
+            }
+            for index in range(1, 6)
+        ]
+        with (
+            patch.object(
+                ask_story_research,
+                "external_sources",
+                return_value=sources,
+            ),
+            patch.object(
+                ask_story_research,
+                "_fetch_article_text",
+                side_effect=lambda source: f"Full text for {source['id']}",
+            ) as fetch,
+        ):
+            researched, _disclosure = ask_story_research.research_topic_sources(
+                "Pax Silica",
+                limit=5,
+            )
+
+        self.assertEqual(fetch.call_count, 2)
+        self.assertEqual(researched[0]["evidence"], "Full text for pax-1")
+        self.assertEqual(researched[1]["evidence"], "Full text for pax-2")
+        self.assertEqual(researched[2]["evidence"], sources[2]["summary"])
+
+    def test_topic_research_skips_page_fetch_when_feed_excerpt_is_sufficient(self):
+        source = {
+            "id": "pax-source",
+            "url": "https://www.reuters.com/world/pax-silica",
+            "summary": "A useful publisher summary. " * 12,
+        }
+        with (
+            patch.object(
+                ask_story_research,
+                "external_sources",
+                return_value=[source],
+            ),
+            patch.object(ask_story_research, "_fetch_article_text") as fetch,
+        ):
+            sources, _disclosure = ask_story_research.research_topic_sources(
+                "Pax Silica",
+                limit=5,
+            )
+
+        fetch.assert_not_called()
+        self.assertEqual(sources[0]["evidence"], source["summary"])
+
+    def test_standalone_article_research_defaults_to_five_and_uses_live_sources(self):
+        sources = [
+            {
+                "id": f"pax-{index}",
+                "title": f"Pax Silica report {index}",
+                "source": f"Publisher {index}",
+                "url": f"https://publisher{index}.example/pax-silica",
+            }
+            for index in range(1, 6)
+        ]
+        prompt = (
+            "Write a comprehensive news article about Pax Silica and its "
+            "implications for the Philippines."
+        )
+        with patch.object(
+            main.ask_story_research,
+            "research_topic_sources",
+            return_value=(sources, "Research retrieval found 5 distinct sources."),
+        ) as research_sources:
+            research = main._research_context(
+                [{"role": "user", "content": prompt}],
+                "article_generation",
+            )
+
+        research_sources.assert_called_once()
+        self.assertIn("pax", research_sources.call_args.args[0].casefold())
+        self.assertIn("silica", research_sources.call_args.args[0].casefold())
+        self.assertEqual(research_sources.call_args.kwargs["limit"], 5)
+        self.assertEqual(research["sources"], sources)
+        self.assertEqual(len(research["source_ids"]), 5)
+        self.assertTrue(research["topic_research"])
+        self.assertFalse(research["insufficient"])
+
+    def test_standalone_article_with_no_sources_is_marked_insufficient(self):
+        with patch.object(
+            main.ask_story_research,
+            "research_topic_sources",
+            return_value=([], "Research retrieval found no sources."),
+        ) as research_sources:
+            research = main._research_context(
+                [{
+                    "role": "user",
+                    "content": "Write an article about Pax Silica",
+                }],
+                "article_generation",
+            )
+
+        research_sources.assert_called_once()
+        self.assertEqual(research_sources.call_args.kwargs["limit"], 5)
+        self.assertTrue(research["insufficient"])
+        self.assertIn("couldn’t retrieve", research["prefix"])
+
+    def test_chat_article_generation_uses_researched_evidence_and_direct_links(self):
+        sources = [
+            {
+                "id": f"pax-{index}",
+                "title": f"Pax Silica report {index}",
+                "source": f"Publisher {index}",
+                "url": f"https://publisher{index}.example/pax-silica",
+                "summary": f"Report {index} on Pax Silica.",
+                "article_text": "Detailed retrieved evidence." if index == 1 else "",
+            }
+            for index in range(1, 6)
+        ]
+        prompt = (
+            "Write a news article about Pax Silica and its implications "
+            "for the Philippines."
+        )
+        with (
+            patch.object(
+                main.ask_story_research,
+                "research_topic_sources",
+                return_value=(sources, "Research retrieval found 5 sources."),
+            ),
+            patch.object(main.ai, "_need_client"),
+            patch.object(
+                main.ai,
+                "chat",
+                return_value="The initiative has implications for the Philippines [S1].",
+            ) as generate,
+            patch.object(main, "_ai_language_instruction", return_value=""),
+            patch.object(main, "_save_turn", return_value="conversation-1"),
+        ):
+            result = main.chat(
+                main.ChatIn(messages=[main.Msg(role="user", content=prompt)]),
+                uid=None,
+                stream=False,
+            )
+
+        self.assertIn(
+            "Retrieved article text:\nDetailed retrieved evidence.",
+            generate.call_args.args[1],
+        )
+        self.assertIn("standalone article request", generate.call_args.args[1])
+        for source in sources:
+            self.assertIn(source["url"], result["reply"])
+
+    def test_article_revision_research_uses_pasted_headline_and_writes_full_article(self):
+        messages = [
+            {
+                "role": "user",
+                "content": (
+                    "# PAX SILICA: Philippines Set to Become the World's Leading "
+                    "AI Superpower Following U.S. Agreement\n\n"
+                    "The draft contains claims that need verification."
+                ),
+            },
+            {"role": "assistant", "content": "Here is what is missing."},
+            {"role": "user", "content": "Create the right structure of that article."},
+            {"role": "assistant", "content": "Suggested article structure."},
+            {"role": "user", "content": "Write the complete article."},
+        ]
+        sources = [{
+            "id": "pax-silica-source",
+            "url": "https://example.com/pax-silica",
+            "title": "Pax Silica source",
+            "source": "Example News",
+            "summary": "Verified source evidence.",
+        }]
+
+        with patch.object(
+            main.ask_story_research,
+            "research_topic_sources",
+            return_value=(sources, "Research found 1 relevant source."),
+        ) as research_sources:
+            research = main._research_context(messages, "article_generation")
+
+        research_sources.assert_called_once_with(
+            "pax silica philippines ai agreement",
+            limit=5,
+        )
+        self.assertTrue(research["article_revision"])
+        review_system = main._research_chat_system("auto", [], {})
+        self.assertIn("specific unsupported or contradicted claims", review_system)
+        self.assertIn("Do not rewrite the entire article unless the user asks", review_system)
+        system = main._research_chat_system(
+            "article_generation",
+            research["sources"],
+            research,
+        )
+        self.assertIn("user supplied an article draft", system)
+        self.assertIn("complete, clearly structured MIRA AI DRAFT", system)
+        self.assertIn("entire corrected article", system)
+        self.assertIn("draft and earlier assistant feedback as unverified", system)
+        self.assertIn("checklist of possible gaps", system)
+        self.assertNotIn("deterministic trend list", system)
+
+    def test_chat_does_not_generate_factual_article_without_sources(self):
+        with (
+            patch.object(
+                main.ask_story_research,
+                "research_topic_sources",
+                return_value=([], "Research retrieval found no sources."),
+            ),
+            patch.object(main.ai, "_need_client") as need_client,
+            patch.object(main.ai, "chat") as generate,
+            patch.object(main, "_save_turn", return_value="conversation-1"),
+        ):
+            result = main.chat(
+                main.ChatIn(messages=[
+                    main.Msg(
+                        role="user",
+                        content="Write a news article about Pax Silica.",
+                    )
+                ]),
+                uid=None,
+                stream=False,
+            )
+
+        self.assertIn("can’t responsibly draft a factual article", result["reply"])
+        self.assertIn("MIRA did not retrieve a directly relevant source", result["reply"])
+        need_client.assert_not_called()
+        generate.assert_not_called()
+
+    def test_ask_story_can_retrieve_indexed_institutional_sources(self):
+        institutional_article = {
+            "id": "university-report",
+            "title": "Official university announcement",
+            "summary": "The school participated in the event.",
+            "url": "https://www.example.edu.ph/news",
+        }
+        with (
+            patch.object(
+                main.news, "list_articles", return_value=[institutional_article]
+            ),
+            patch.object(
+                main.intelligence,
+                "fast_search",
+                return_value=([institutional_article], None),
+            ) as search,
+        ):
+            results = main._retrieve(
+                "school event",
+                include_institutional_sources=True,
+            )
+
+        self.assertEqual(results, [institutional_article])
+        self.assertEqual(search.call_args.args[1], [institutional_article])
+
     def test_only_https_allowlisted_publishers_are_accepted(self):
         self.assertEqual(
             ask_story_research._trusted_domain("https://www.reuters.com/world/story"),
@@ -22,6 +338,62 @@ class AskStoryResearchTests(unittest.TestCase):
         )
         self.assertIsNone(
             ask_story_research._trusted_domain("https://reuters.com.attacker.example/story")
+        )
+
+    def test_original_article_fetch_resolves_google_news_redirect(self):
+        google_url = "https://news.google.com/rss/articles/article-token?oc=5"
+        publisher_url = "https://newsinfo.inquirer.net/story"
+        article = {"url": google_url, "title": "Selected story"}
+        ask_story_research._ARTICLE_TEXT_CACHE.pop(google_url, None)
+        with (
+            patch.object(
+                ask_story_research.news,
+                "_decode_google_news_urls",
+                return_value={google_url: publisher_url},
+            ) as decode,
+            patch.object(
+                ask_story_research,
+                "_fetch_article_text",
+                return_value="Full original article text",
+            ) as fetch,
+        ):
+            text = ask_story_research.fetch_original_article_text(article)
+
+        self.assertEqual(text, "Full original article text")
+        decode.assert_called_once_with([google_url], timeout=2)
+        self.assertEqual(fetch.call_args.args[0]["url"], publisher_url)
+
+    def test_original_article_fetch_caches_failed_retrieval(self):
+        article_url = "https://reuters.com/ask-story-cache-negative-test"
+        article = {"url": article_url}
+        ask_story_research._ARTICLE_TEXT_CACHE.pop(article_url, None)
+        with patch.object(
+            ask_story_research, "_fetch_article_text", return_value=""
+        ) as fetch:
+            first_result = ask_story_research.fetch_original_article_text(article)
+            second_result = ask_story_research.fetch_original_article_text(article)
+
+        self.assertEqual(first_result, "")
+        self.assertEqual(second_result, "")
+        fetch.assert_called_once()
+
+    def test_selected_green_left_article_uses_full_text_fetch_limit(self):
+        article_url = "https://www.greenleft.org.au/content/pax-silica"
+        article = {"url": article_url}
+        ask_story_research._ARTICLE_TEXT_CACHE.pop(article_url, None)
+
+        with patch.object(
+            ask_story_research,
+            "_fetch_article_text",
+            return_value="Full Green Left article text",
+        ) as fetch:
+            text = ask_story_research.fetch_original_article_text(article)
+
+        self.assertEqual(text, "Full Green Left article text")
+        fetch.assert_called_once_with(
+            article,
+            max_chars=ask_story_research._MAX_SELECTED_ARTICLE_TEXT_CHARS,
+            allow_selected_publisher=True,
         )
 
     def test_research_discloses_when_fewer_than_requested_publishers_are_found(self):
@@ -99,10 +471,583 @@ class AskStoryResearchTests(unittest.TestCase):
 
         self.assertEqual(
             [source["domain"] for source in sources],
-            ["inquirer.net", "rappler.com"],
+            ["rappler.com"],
         )
-        self.assertIn("only 2 distinct", disclosure)
+        self.assertIn("only 1 distinct", disclosure)
         self.assertIn("selected story and unrelated stories are excluded", disclosure)
+
+    def test_related_sources_reject_regional_overlap_without_event_evidence(self):
+        article = {
+            "title": "Agri-IGNITE Year 2 showcases digital innovations for farming and fisheries in Caraga",
+            "source": "The Mindanao Sentinel",
+            "url": "https://themindanaosentinel.com/agri-ignite",
+            "summary": "Students demonstrated agriculture and fisheries technology.",
+        }
+        unrelated = {
+            "title": "Visayas, Mindanao outpace Metro Manila in 2025 growth",
+            "source": "Philippine Daily Inquirer",
+            "url": "https://business.inquirer.net/regional-growth",
+            "summary": "Caraga and other regions reported economic growth.",
+        }
+
+        sources = ask_story_research.related_sources(
+            article,
+            "Identify the 5 Ws and 1 H",
+            [unrelated],
+        )
+
+        self.assertEqual(sources, [])
+
+    def test_related_sources_reject_other_matches_sharing_only_sports_terms(self):
+        article = {
+            "title": "Premier League: Chelsea impress in victory over 10-man Liverpool",
+            "summary": (
+                "Chelsea beat Liverpool 3-0 at Stamford Bridge to register "
+                "successive Premier League wins."
+            ),
+            "source": "France 24",
+            "url": "https://www.france24.com/en/sports/chelsea-liverpool",
+        }
+        unrelated_matches = [
+            {
+                "title": "Masked Manchester United protesters stop team bus, doubt over Coventry game",
+                "summary": (
+                    "A Premier League match was delayed 95 minutes after "
+                    "protesters stopped the team bus."
+                ),
+                "source": "Al Jazeera",
+                "url": "https://www.aljazeera.com/sports/manchester-united-protest",
+            },
+            {
+                "title": "Chaos and confusion at the Man United game that almost did not happen",
+                "summary": (
+                    "The Premier League fixture against Coventry was delayed "
+                    "after fans stopped the team bus."
+                ),
+                "source": "BBC",
+                "url": "https://www.bbc.com/sport/football/manchester-united-coventry",
+            },
+        ]
+        relevant_match = {
+            "title": "Chelsea beat Liverpool 3-0 at Stamford Bridge",
+            "summary": (
+                "Chelsea's victory over Liverpool brought successive Premier "
+                "League wins."
+            ),
+            "source": "Reuters",
+            "url": "https://www.reuters.com/sports/chelsea-liverpool",
+        }
+
+        sources = ask_story_research.related_sources(
+            article,
+            "Identify the 5 Ws and 1 H",
+            [*unrelated_matches, relevant_match],
+        )
+
+        self.assertEqual(
+            [source["title"] for source in sources],
+            [relevant_match["title"]],
+        )
+
+    def test_relevance_terms_do_not_count_possessives_as_distinct_topics(self):
+        self.assertEqual(
+            ask_story_research._relevance_terms("Duterte Duterte's"),
+            {"duterte"},
+        )
+
+    def test_related_sources_reject_generic_peace_and_pushes_overlap(self):
+        article = {
+            "title": "PBBM pushes youth welfare, stronger defense, peace initiatives",
+            "summary": (
+                "President Ferdinand Marcos Jr. met BARMM Chief Minister "
+                "Abdulraof Macacua, Sulu officials, and AFP leaders."
+            ),
+            "source": "Philippine News Agency",
+            "url": "https://www.pna.gov.ph/articles/selected-story",
+        }
+        unrelated = [
+            {
+                "title": "Europe pushes for Ukraine peace talks",
+                "summary": "Russia and Ukraine discussed a new peace proposal.",
+                "source": "France 24",
+                "url": "https://www.france24.com/en/europe/ukraine-talks",
+            },
+            {
+                "title": "PNP pushes anti-bullying drive after Maguindanao school shooting",
+                "summary": "The campaign aims to protect youth after the school attack.",
+                "source": "Philippine Daily Inquirer",
+                "url": "https://newsinfo.inquirer.net/anti-bullying-drive",
+            },
+        ]
+        relevant = {
+            "title": "Marcos meets BARMM chief to discuss Sulu transition",
+            "summary": (
+                "President Marcos and Abdulraof Macacua discussed the BARMM "
+                "transition and Sulu officials."
+            ),
+            "source": "Rappler",
+            "url": "https://www.rappler.com/philippines/marcos-barmm-sulu",
+        }
+
+        self.assertEqual(
+            [
+                ask_story_research._is_relevant_to_story(
+                    article,
+                    "Give me 3 sources related to this article",
+                    candidate,
+                    require_requested_topics=True,
+                )
+                for candidate in unrelated
+            ],
+            [False, False],
+        )
+        self.assertTrue(
+            ask_story_research._is_relevant_to_story(
+                article,
+                "Give me 3 sources related to this article",
+                relevant,
+                require_requested_topics=True,
+            )
+        )
+
+    def test_requested_topic_requires_two_topic_matches_not_a_side_mention(self):
+        article = {
+            "title": "Filipino Canadians protest Pax Silica amid Trump's Manila visit",
+            "summary": (
+                "Filipino Canadians rallied against Pax Silica during Trump's "
+                "Manila visit."
+            ),
+            "source": "Frequency News",
+            "url": "https://frequencynews.ca/pax-silica-protest",
+        }
+        request = "provide me 3 sources related to pax silica rally or protest"
+        unrelated = {
+            "title": "Donald Trump posthumously pardons jazz great Billie Holiday",
+            "summary": "The pardon drew a protest from music historians.",
+            "source": "The Guardian",
+            "url": "https://www.theguardian.com/music/billie-holiday-pardon",
+        }
+        related = {
+            "title": "Aeta elder stands her ground as she faces Pax Silica",
+            "summary": "Residents protested Pax Silica relocation threats.",
+            "source": "Rappler",
+            "url": "https://www.rappler.com/philippines/aeta-pax-silica",
+        }
+
+        self.assertTrue(main._is_source_list_only_request(request))
+        self.assertEqual(ask_story_research.requested_source_count(request), 3)
+        self.assertFalse(
+            ask_story_research._is_relevant_to_story(
+                article,
+                request,
+                unrelated,
+                require_requested_topics=True,
+            )
+        )
+        self.assertTrue(
+            ask_story_research._is_relevant_to_story(
+                article,
+                request,
+                related,
+                require_requested_topics=True,
+            )
+        )
+        sources = ask_story_research.related_sources(
+            article,
+            request,
+            [unrelated, related],
+            limit=3,
+            require_requested_topics=True,
+        )
+        self.assertEqual([source["url"] for source in sources], [related["url"]])
+
+    def test_impeachment_source_list_excludes_other_trials_and_duplicate_live_updates(self):
+        article = {
+            "title": "LIVE UPDATES: Impeachment trial of Vice President Sara Duterte",
+            "summary": (
+                "Rappler's live coverage of Vice President Sara Duterte's "
+                "impeachment trial at the Senate."
+            ),
+            "source": "Rappler",
+            "url": "https://www.rappler.com/philippines/sara-duterte-impeachment-live",
+        }
+        candidates = [
+            {
+                "title": "LIVE UPDATES: Sara Duterte impeachment trial | Dec. 3, 2026",
+                "summary": "Live updates on Sara Duterte's impeachment trial.",
+                "source": "Philippine Daily Inquirer",
+                "url": "https://www.inquirer.net/497706/sara-duterte-impeachment-live",
+            },
+            {
+                "title": "Duterte's ICC trial: What is at stake for the Philippines?",
+                "summary": "The ICC case concerns former president Rodrigo Duterte.",
+                "source": "Deutsche Welle",
+                "url": "https://www.dw.com/en/duterte-icc-trial/a-80075657",
+            },
+            {
+                "title": "Ressa recounts drug-war victims at Duterte trial",
+                "summary": "The report covers testimony in Rodrigo Duterte's ICC case.",
+                "source": "Al Jazeera",
+                "url": "https://www.aljazeera.com/news/ressa-duterte-trial",
+            },
+            {
+                "title": "Middle East live: Israel says it killed Hamas military chief",
+                "summary": "Updates from the conflict in Gaza.",
+                "source": "France 24",
+                "url": "https://www.france24.com/en/live/middle-east",
+            },
+            {
+                "title": "Senate details evidence in Sara Duterte impeachment complaint",
+                "summary": (
+                    "Senators discussed evidence and the next steps in the "
+                    "impeachment complaint against Sara Duterte."
+                ),
+                "source": "AP News",
+                "url": "https://apnews.com/article/sara-duterte-impeachment",
+            },
+        ]
+
+        sources = ask_story_research.related_sources(
+            article,
+            "give me 4 sources related to this article",
+            candidates,
+            limit=4,
+            require_requested_topics=True,
+        )
+
+        self.assertEqual(
+            [source["url"] for source in sources],
+            [candidates[-1]["url"]],
+        )
+
+    def test_protest_request_excludes_general_pax_silica_coverage(self):
+        article = {
+            "title": "Pax Silica: who benefits, whose industrial strategy?",
+            "summary": "A rejoinder to supporters of the Pax Silica initiative.",
+            "source": "Green Left",
+            "url": "https://www.greenleft.org.au/content/pax-silica-strategy",
+        }
+        request = "Give me 3 sources about the protest of Pax Silica"
+        general_coverage = {
+            "title": "Pax Silica explained: its industrial strategy",
+            "summary": "An overview of the initiative and its economic aims.",
+            "source": "AP News",
+            "url": "https://apnews.com/article/pax-silica-strategy",
+        }
+        protest_coverage = {
+            "title": "Anti-imperialist rally calls for rejection of Pax Silica",
+            "summary": "Protesters rallied outside a military base against the initiative.",
+            "source": "Reuters",
+            "url": "https://www.reuters.com/world/pax-silica-rally",
+        }
+
+        self.assertFalse(
+            ask_story_research._is_relevant_to_story(
+                article,
+                request,
+                general_coverage,
+                require_requested_topics=True,
+            )
+        )
+        self.assertTrue(
+            ask_story_research._is_relevant_to_story(
+                article,
+                request,
+                protest_coverage,
+                require_requested_topics=True,
+            )
+        )
+
+    def test_source_list_resolves_trusted_google_news_cache_articles(self):
+        articles = [
+            {
+                "id": "pax-silica-policy",
+                "title": "Pax Silica: Development at what cost?",
+                "summary": "The initiative could bring industrial development.",
+                "source": "Inquirer.net",
+                "url": "https://www.inquirer.net/news/pax-silica-policy",
+            },
+            {
+                "id": "inquirer-protest-1",
+                "title": "President perplexed by protests vs Pax Silica",
+                "summary": "The president addressed protests against the initiative.",
+                "source": "Inquirer.net",
+                "url": "https://news.google.com/rss/articles/inquirer-protest-1?oc=5",
+            },
+            {
+                "id": "inquirer-protest-2",
+                "title": "NUPL hits Marcos remark on Pax Silica protests",
+                "summary": "The lawyers' group criticized the president's remarks.",
+                "source": "Inquirer.net",
+                "url": "https://news.google.com/rss/articles/inquirer-protest-2?oc=5",
+            },
+            {
+                "id": "untrusted-publisher",
+                "title": "Anti-imperialist rally rejects Pax Silica",
+                "summary": "Activists rallied against the initiative.",
+                "source": "Fight Back! News",
+                "url": "https://news.google.com/rss/articles/untrusted?oc=5",
+            },
+        ]
+        decoded_urls = {
+            articles[1]["url"]: "https://newsinfo.inquirer.net/news/pax-silica-protests",
+            articles[2]["url"]: "https://www.inquirer.net/news/pax-silica-rally",
+            articles[3]["url"]: "https://fightbacknews.org/articles/pax-silica-rally",
+        }
+
+        with patch.object(
+            main.news, "_decode_google_news_urls", return_value=decoded_urls
+        ) as decode_urls:
+            sources = main._rank_source_list(
+                "protest pax silica",
+                articles,
+                limit=3,
+            )
+
+        self.assertEqual(
+            [source["id"] for source in sources],
+            ["inquirer-protest-1", "inquirer-protest-2"],
+        )
+        self.assertEqual(
+            [source["url"] for source in sources],
+            [
+                "https://newsinfo.inquirer.net/news/pax-silica-protests",
+                "https://www.inquirer.net/news/pax-silica-rally",
+            ],
+        )
+        self.assertEqual(
+            decode_urls.call_args_list,
+            [
+                call([articles[1]["url"]], timeout=3.0),
+                call([articles[2]["url"]], timeout=3.0),
+            ],
+        )
+
+    def test_source_list_keeps_trusted_cached_google_news_links_without_resolving(self):
+        article = {
+            "id": "inquirer-protest",
+            "title": "President perplexed by protests vs Pax Silica",
+            "summary": "The president addressed protests against the initiative.",
+            "source": "Inquirer.net",
+            "url": "https://news.google.com/rss/articles/inquirer-protest?oc=5",
+        }
+
+        with patch.object(main.news, "_decode_google_news_urls") as decode_urls:
+            sources = main._rank_source_list(
+                "protest pax silica",
+                [article],
+                limit=3,
+                resolve_google_urls=False,
+            )
+
+        self.assertEqual([source["id"] for source in sources], ["inquirer-protest"])
+        self.assertEqual(sources[0]["url"], article["url"])
+        decode_urls.assert_not_called()
+
+    def test_ask_story_ranks_source_list_by_the_requested_topic(self):
+        article = {
+            "id": "pax-silica-story",
+            "title": "Pax Silica: who benefits, whose industrial strategy?",
+            "summary": "A rejoinder to supporters of the Pax Silica initiative.",
+        }
+        with (
+            patch.object(main.news, "get_article", return_value=article),
+            patch.dict(
+                main.news._cache,
+                {"items": [], "stored_loaded": True},
+            ),
+            patch.object(
+                main, "_cached_ask_story_sources", return_value=None
+            ),
+            patch.object(
+                main, "_rank_source_list", return_value=[]
+            ) as rank_sources,
+            patch.object(
+                main.ask_story_research,
+                "research_sources",
+                return_value=([], "No sources found."),
+            ),
+            patch.object(main, "_cache_ask_story_sources"),
+        ):
+            main.ask(
+                main.AskIn(
+                    article_id="pax-silica-story",
+                    messages=[main.Msg(
+                        role="user",
+                        content="Give me 3 sources about the protest of Pax Silica",
+                    )],
+                ),
+                uid=None,
+            )
+
+        self.assertEqual(rank_sources.call_args.args[0], "protest pax silica")
+
+    def test_source_list_prioritizes_topic_and_finds_requested_protest_reports(self):
+        article = {
+            "title": "Pax Silica: who benefits, whose industrial strategy?",
+            "summary": "A rejoinder to supporters of the Pax Silica initiative.",
+            "source": "Green Left",
+            "url": "https://www.greenleft.org.au/content/pax-silica-strategy",
+        }
+        request = "Give me 3 sources about the protest of Pax Silica"
+        topic_query = "protest pax silica"
+        cached_articles = [
+            {
+                "title": "Pax Silica explained: its industrial strategy",
+                "summary": "An overview of the initiative and its economic aims.",
+                "source": "AP News",
+                "url": "https://apnews.com/article/pax-silica-strategy",
+            },
+            {
+                "title": "NUPL hits Marcos remark on Pax Silica protests",
+                "summary": "The lawyers' group criticized the president's remarks.",
+                "source": "Inquirer.net",
+                "url": "https://www.inquirer.net/news/pax-silica-protests",
+            },
+            {
+                "title": "President perplexed by protests vs Pax Silica",
+                "summary": "The president addressed protests against the initiative.",
+                "source": "Inquirer.net",
+                "url": "https://newsinfo.inquirer.net/news/pax-silica-protests",
+            },
+        ]
+        live_reports = [
+            {
+                "title": "Protests to greet Trump in Manila over Pax Silica",
+                "summary": "Demonstrators planned protests against Pax Silica.",
+                "source": "Rappler",
+                "domain": "rappler.com",
+                "url": "https://www.rappler.com/philippines/pax-silica-protest/",
+            },
+        ]
+
+        with (
+            patch.object(
+                ask_story_research, "external_sources", return_value=[]
+            ) as external_search,
+            patch.object(
+                ask_story_research,
+                "_google_news_candidates",
+                side_effect=lambda query, **_kwargs: (
+                    live_reports if query == topic_query else []
+                ),
+            ) as search,
+        ):
+            sources, disclosure = ask_story_research.research_sources(
+                article,
+                request,
+                cached_articles,
+                limit=3,
+                fetch_article_text=False,
+            )
+
+        self.assertEqual(
+            [source["domain"] for source in sources],
+            ["inquirer.net", "inquirer.net", "rappler.com"],
+        )
+        self.assertEqual(external_search.call_args.args[0], topic_query)
+        self.assertEqual(search.call_args_list[0].args[0], topic_query)
+        self.assertIn("3 distinct", disclosure)
+
+    def test_generic_topic_word_does_not_block_relevant_source_results(self):
+        article = {
+            "title": "LIVE UPDATES: Impeachment trial of Vice President Sara Duterte",
+            "summary": (
+                "Rappler's live coverage of Vice President Sara Duterte's "
+                "impeachment trial at the Senate."
+            ),
+            "source": "Rappler",
+            "url": "https://www.rappler.com/philippines/sara-duterte-impeachment-live",
+        }
+        request = "give me 3 sources related to this topic"
+        relevant = {
+            "title": "Senate details evidence in Sara Duterte impeachment complaint",
+            "summary": (
+                "Senators discussed evidence and the next steps in the "
+                "impeachment complaint against Sara Duterte."
+            ),
+            "source": "AP News",
+            "url": "https://apnews.com/article/sara-duterte-impeachment",
+        }
+
+        self.assertTrue(main._is_source_list_only_request(request))
+        self.assertEqual(ask_story_research.requested_source_count(request), 3)
+        self.assertEqual(
+            ask_story_research._relevance_terms(request),
+            set(),
+        )
+        self.assertTrue(
+            ask_story_research._is_relevant_to_story(
+                article,
+                request,
+                relevant,
+                require_requested_topics=True,
+            )
+        )
+
+    def test_source_list_continues_headline_search_until_requested_count_is_met(self):
+        article = {
+            "title": "PBBM pushes youth welfare, stronger defense, peace initiatives",
+            "summary": (
+                "President Ferdinand Marcos Jr. met BARMM Chief Minister "
+                "Abdulraof Macacua, Sulu officials, and AFP leaders."
+            ),
+            "source": "Philippine News Agency",
+            "url": "https://www.pna.gov.ph/articles/selected-story",
+        }
+        captured = {
+            "title": "Marcos meets BARMM chief to discuss Sulu transition",
+            "summary": (
+                "President Marcos and Abdulraof Macacua discussed the BARMM "
+                "transition and Sulu officials."
+            ),
+            "source": "Rappler",
+            "url": "https://www.rappler.com/philippines/marcos-barmm-sulu",
+        }
+        second = {
+            "title": "AFP officials discuss modernization with Marcos",
+            "summary": "Marcos met AFP leaders to discuss military modernization.",
+            "source": "Reuters",
+            "url": "https://www.reuters.com/world/afp-modernization",
+            "domain": "reuters.com",
+        }
+        third = {
+            "title": "Sulu transition discussed by Marcos and BARMM officials",
+            "summary": "Marcos and BARMM officials discussed the Sulu transition.",
+            "source": "AP News",
+            "url": "https://apnews.com/article/sulu-transition",
+            "domain": "apnews.com",
+        }
+        search_results = {
+            article["title"]: [second],
+            ask_story_research._broad_search_query(article): [third],
+        }
+
+        with (
+            patch.object(
+                ask_story_research, "external_sources", return_value=[]
+            ),
+            patch.object(
+                ask_story_research,
+                "_google_news_candidates",
+                side_effect=lambda query, **_kwargs: search_results.get(query, []),
+            ) as search,
+        ):
+            sources, disclosure = ask_story_research.research_sources(
+                article,
+                "Give me 3 sources related to this article",
+                [captured],
+                limit=3,
+                fetch_article_text=False,
+            )
+
+        self.assertEqual(len(sources), 3)
+        self.assertEqual(
+            [source["domain"] for source in sources],
+            ["rappler.com", "reuters.com", "apnews.com"],
+        )
+        self.assertIn("3 distinct", disclosure)
+        self.assertGreaterEqual(search.call_count, 2)
 
     def test_explicit_source_topic_excludes_generic_campaign_matches(self):
         article = {
@@ -204,16 +1149,14 @@ class AskStoryResearchTests(unittest.TestCase):
         ):
             with (
                 self.subTest(prompt=prompt),
-                patch.object(main.news, "ensure_stored_cache_loaded"),
-                patch.object(main, "_retrieve", return_value=articles),
-                patch.object(
-                    main.news,
-                    "search_discovery",
-                    return_value={"articles": [], "source_errors": []},
-                ),
+                patch.object(main.news, "cached_articles", return_value=articles),
+                patch.object(main.news, "search_discovery") as search,
+                patch.object(main.ask_story_research, "external_sources") as external,
                 patch.object(
                     main, "_rank_chat_sources",
-                    side_effect=lambda _query, candidates, limit: candidates[:limit],
+                    side_effect=lambda query, candidates, limit: (
+                        candidates[:limit] if query is not None else []
+                    ),
                 ) as rank_sources,
             ):
                 result = main._research_context(
@@ -223,6 +1166,8 @@ class AskStoryResearchTests(unittest.TestCase):
 
             self.assertEqual(len(result["sources"]), expected_count)
             self.assertEqual(rank_sources.call_args.kwargs["limit"], expected_count)
+            search.assert_not_called()
+            external.assert_not_called()
 
     def test_chat_source_request_uses_enough_captured_sources_without_external_search(self):
         articles = [
@@ -241,9 +1186,9 @@ class AskStoryResearchTests(unittest.TestCase):
                 {"items": articles, "stored_loaded": False},
             ),
             patch.object(main.news, "ensure_stored_cache_loaded") as ensure_stored,
-            patch.object(main, "_retrieve", return_value=articles),
-            patch.object(main, "_rank_chat_sources", return_value=articles),
+            patch.object(main, "_rank_source_list", return_value=articles),
             patch.object(main.news, "search_discovery") as search,
+            patch.object(main.ask_story_research, "external_sources") as external,
         ):
             started = time.perf_counter()
             result = main._research_context(
@@ -255,6 +1200,7 @@ class AskStoryResearchTests(unittest.TestCase):
         self.assertLess(elapsed, 5.0)
         ensure_stored.assert_not_called()
         search.assert_not_called()
+        external.assert_not_called()
         self.assertEqual(
             [source["retrieval_origin"] for source in result["sources"]],
             ["captured", "captured"],
@@ -454,18 +1400,24 @@ class AskStoryResearchTests(unittest.TestCase):
             },
         ]
         with (
-            patch.dict(main.news._cache, {"items": []}),
+            patch.object(main.news, "cached_articles", return_value=live_articles),
+            patch.object(
+                main.intelligence,
+                "fast_search",
+                return_value=(live_articles, None),
+            ),
             patch.object(
                 main.ask_story_research,
                 "external_sources",
-                return_value=live_articles[:2],
+                return_value=[],
             ) as external_search,
             patch.object(main.news, "search_discovery") as search,
         ):
             result = main._research_context(messages, "auto")
 
-        self.assertIn("pax", external_search.call_args.args[0].casefold())
-        self.assertIn("silica", external_search.call_args.args[0].casefold())
+        self.assertIn("pax", result["validation_query"].casefold())
+        self.assertIn("silica", result["validation_query"].casefold())
+        external_search.assert_not_called()
         search.assert_not_called()
         self.assertEqual(
             [source["id"] for source in result["sources"]],
@@ -535,7 +1487,27 @@ class AskStoryResearchTests(unittest.TestCase):
             ["inquirer-one", "rappler", "bbc-uk", "ap"],
         )
 
-    def test_chat_source_fallback_searches_once_after_captured_sources(self):
+    def test_chat_sources_keep_trusted_cached_google_news_links(self):
+        article = {
+            "id": "inquirer-cached",
+            "title": "Pax Silica protests in the Philippines",
+            "summary": "Philippine groups protest the Pax Silica initiative.",
+            "source": "Inquirer.net",
+            "url": "https://news.google.com/rss/articles/inquirer-cached?oc=5",
+        }
+        with patch.object(
+            main.intelligence,
+            "fast_search",
+            return_value=([article], None),
+        ):
+            sources = main._rank_chat_sources(
+                "Pax Silica protests Philippines", [article]
+            )
+
+        self.assertEqual([source["id"] for source in sources], ["inquirer-cached"])
+        self.assertEqual(sources[0]["url"], article["url"])
+
+    def test_chat_source_request_uses_only_cached_sources(self):
         messages = [{
             "role": "user",
             "content": "Give me at least 4 sources related to Pax Silica Philippines",
@@ -554,26 +1526,12 @@ class AskStoryResearchTests(unittest.TestCase):
                 "url": "https://www.rappler.com/technology/pax-silica",
             },
         ]
-        external = [
-            {
-                "id": "pax-ap",
-                "title": "Pax Silica and the Philippines",
-                "summary": "The Philippines responds to Pax Silica.",
-                "url": "https://apnews.com/article/pax-silica",
-            },
-            {
-                "id": "pax-reuters",
-                "title": "Pax Silica and Philippine policy",
-                "summary": "Philippine policy on Pax Silica.",
-                "url": "https://www.reuters.com/world/pax-silica",
-            },
-        ]
         with (
             patch.dict(main.news._cache, {"items": captured}),
             patch.object(
                 main.ask_story_research,
                 "external_sources",
-                return_value=external,
+                return_value=[],
             ) as external_search,
             patch.object(main.news, "search_discovery") as search,
         ):
@@ -581,17 +1539,50 @@ class AskStoryResearchTests(unittest.TestCase):
 
         self.assertEqual(
             [source["id"] for source in result["sources"]],
-            ["pax-inquirer", "pax-rappler", "pax-ap", "pax-reuters"],
+            ["pax-inquirer", "pax-rappler"],
         )
-        external_search.assert_called_once()
+        external_search.assert_not_called()
         search.assert_not_called()
 
+    def test_source_list_request_uses_live_search_when_cache_has_no_matches(self):
+        messages = [{
+            "role": "user",
+            "content": "provide 4 sources related pax silica",
+        }]
+        live_sources = [{
+            "id": "pax-reuters",
+            "title": "Pax Silica report",
+            "source": "Reuters",
+            "url": "https://www.reuters.com/world/pax-silica",
+            "retrieval_origin": "external",
+        }]
+        with (
+            patch.object(main.news, "cached_articles", return_value=[]),
+            patch.object(
+                main, "_discover_chat_sources", return_value=(live_sources, False)
+            ) as discover,
+        ):
+            result = main._research_context(messages, "auto")
+
+        self.assertIn("pax", discover.call_args.args[0].casefold())
+        self.assertIn("silica", discover.call_args.args[0].casefold())
+        self.assertEqual(discover.call_args.args[2], 4)
+        self.assertTrue(discover.call_args.kwargs["fast_fallback"])
+        self.assertEqual(result["sources"], live_sources)
+        self.assertEqual(result["source_ids"], ["pax-reuters"])
+
     def test_ask_story_uses_default_and_requested_source_counts(self):
-        article = {"id": "story-id", "title": "Selected story"}
+        article = {
+            "id": "story-id",
+            "title": "Selected story",
+            "summary": "Cached summary",
+        }
         cases = (
             ("What does this mean?", 4, False),
             ("Find 3 sources about this story", 3, True),
+            ("Who participated?", 4, False),
         )
+        article_text_results = iter(("Full article text", "Cached summary"))
         for prompt, expected_count, deep_research in cases:
             with (
                 self.subTest(prompt=prompt),
@@ -599,8 +1590,13 @@ class AskStoryResearchTests(unittest.TestCase):
                     main.news, "get_article", return_value=article
                 ) as get_article,
                 patch.object(
-                    main.news, "article_text", return_value="Article text"
+                    main.news, "article_text", side_effect=article_text_results
                 ) as article_text,
+                patch.object(
+                    main.ask_story_research,
+                    "fetch_original_article_text",
+                    return_value="",
+                ),
                 patch.object(main.news, "ensure_stored_cache_loaded"),
                 patch.object(main, "_retrieve", return_value=[]) as retrieve,
                 patch.object(
@@ -632,8 +1628,20 @@ class AskStoryResearchTests(unittest.TestCase):
             )
             self.assertEqual(research_sources.called, deep_research)
             source_list_only = prompt == "Find 3 sources about this story"
-            self.assertEqual(article_text.called, deep_research and not source_list_only)
+            self.assertEqual(article_text.called, not source_list_only)
             self.assertEqual(generate.called, not source_list_only)
+            if prompt == "What does this mean?":
+                self.assertIn("Full article text", generate.call_args.args[1])
+                self.assertNotIn("Cached article summary", generate.call_args.args[1])
+                self.assertIn(
+                    "Selected story\nCached summary\nWhat does this mean?",
+                    retrieve.call_args.args[0],
+                )
+            if prompt == "Who participated?":
+                self.assertIn(
+                    "Cached article summary:\nCached summary",
+                    generate.call_args.args[1],
+                )
             if deep_research:
                 self.assertEqual(
                     research_sources.call_args.kwargs["limit"],
@@ -644,17 +1652,82 @@ class AskStoryResearchTests(unittest.TestCase):
                     not source_list_only,
                 )
 
+    def test_ask_story_uses_indexed_evidence_for_missing_5w_answer(self):
+        article = {
+            "id": "selected-story",
+            "title": "Agri-IGNITE Year 2 showcases farming in Caraga",
+            "summary": "Students presented projects at the event.",
+            "source": "The Mindanao Sentinel",
+            "url": "https://themindanaosentinel.com/story",
+        }
+        supporting_article = {
+            "id": "pia-report",
+            "title": "Caraga universities participate in Agri-IGNITE Year 2",
+            "summary": (
+                "Caraga State University and Surigao del Norte State University "
+                "participated in the Agri-IGNITE event."
+            ),
+            "source": "Philippine Information Agency",
+            "url": "https://pia.gov.ph/news/caraga-agri-ignite",
+        }
+        messages = [
+            main.Msg(role="user", content="Who participated in Agri-IGNITE?"),
+            main.Msg(role="assistant", content="Students presented projects."),
+            main.Msg(role="user", content="What schools did they attend?"),
+        ]
+        with (
+            patch.object(main.news, "get_article", return_value=article),
+            patch.object(main.news, "article_text", return_value="Students presented projects."),
+            patch.object(
+                main.ask_story_research,
+                "fetch_original_article_text",
+                return_value="",
+            ),
+            patch.object(
+                main, "_retrieve", return_value=[supporting_article]
+            ) as retrieve,
+            patch.object(main, "_ai_language_instruction", return_value=""),
+            patch.object(
+                main.ask_story,
+                "generate",
+                return_value=(
+                    "Caraga State University and Surigao del Norte State University [S1].",
+                    "model",
+                ),
+            ) as generate,
+            patch.object(main, "_save_story_turn", return_value=None),
+        ):
+            result = main.ask(
+                main.AskIn(article_id="selected-story", messages=messages),
+                uid=None,
+            )
+            result = _ask_result(result)
+
+        self.assertIn(
+            supporting_article["summary"],
+            generate.call_args.args[1],
+        )
+        self.assertIn(
+            "Who participated in Agri-IGNITE?",
+            retrieve.call_args.args[0],
+        )
+        self.assertIn(
+            "Caraga State University and Surigao del Norte State University",
+            result["reply"],
+        )
+        self.assertIn("https://pia.gov.ph/news/caraga-agri-ignite", result["reply"])
+
     def test_ask_story_streams_status_and_lists_sources_without_ai(self):
-        async def collect(response, retrieve):
+        async def collect(response: object, retrieve) -> list[str]:
+            response = _streaming_response(response)
             iterator = response.body_iterator.__aiter__()
-            first = await iterator.__anext__()
-            first = first.decode("utf-8") if isinstance(first, bytes) else first
+            first = _decode_stream_chunk(await iterator.__anext__())
             self.assertIn("MIRA is analysing", first)
             retrieve.assert_not_called()
             return [
                 first,
                 *[
-                    item.decode("utf-8") if isinstance(item, bytes) else item
+                    _decode_stream_chunk(item)
                     async for item in iterator
                 ],
             ]
@@ -708,6 +1781,117 @@ class AskStoryResearchTests(unittest.TestCase):
         article_text.assert_not_called()
         generate_stream.assert_not_called()
         ensure_stored.assert_not_called()
+
+    def test_ask_story_stream_repairs_an_incomplete_5w1h_answer(self):
+        article = {
+            "id": "article-5w1h",
+            "title": "A story about a public event",
+            "summary": "The article reports on a public event.",
+            "source": "Publisher",
+            "url": "https://publisher.example/event",
+        }
+        introduction = (
+            "Based on the available summary, here are the 5 Ws and 1 H."
+        )
+        completion = "\n".join(
+            f"**{label}:** Article-supported details."
+            for label in ("WHO", "WHAT", "WHEN", "WHERE", "WHY", "HOW")
+        )
+
+        with (
+            patch.object(main.news, "get_article", return_value=article),
+            patch.object(main, "_retrieve", return_value=[]),
+            patch.object(main.ask_story_research, "related_sources", return_value=[]),
+            patch.object(
+                main.ask_story_research,
+                "fetch_original_article_text",
+                return_value="Full article text.",
+            ),
+            patch.object(
+                main.ask_story,
+                "generate_stream",
+                side_effect=[
+                    iter([(introduction, "test-model")]),
+                    iter([(completion, "test-model")]),
+                ],
+            ) as generate_stream,
+            patch.object(main, "_save_story_turn", return_value="conversation-1"),
+        ):
+            response = main.ask(
+                main.AskIn(
+                    article_id="article-5w1h",
+                    messages=[main.Msg(
+                        role="user",
+                        content="Identify the 5 Ws and 1 H",
+                    )],
+                ),
+                uid=None,
+                stream=True,
+            )
+            chunks = asyncio.run(
+                _collect_streaming_response(response)
+            )
+
+        events = [
+            json.loads(chunk.removeprefix("data: ").strip())
+            for chunk in chunks
+        ]
+        self.assertEqual(events[-1]["type"], "done", events)
+        reply = events[-1]["reply"]
+        self.assertIn(introduction, reply)
+        for label in ("WHO", "WHAT", "WHEN", "WHERE", "WHY", "HOW"):
+            self.assertIn(f"**{label}:**", reply)
+        self.assertEqual(generate_stream.call_count, 2)
+        self.assertIn("WHO", generate_stream.call_args_list[1].args[0][-1]["content"])
+
+    def test_ask_story_repairs_an_incomplete_5w1h_nonstream_answer(self):
+        article = {
+            "id": "article-5w1h",
+            "title": "A story about a public event",
+            "summary": "The article reports on a public event.",
+            "source": "Publisher",
+            "url": "https://publisher.example/event",
+        }
+        introduction = "Here are the requested 5 Ws and 1 H."
+        completion = "\n".join(
+            f"**{label}:** Article-supported details."
+            for label in ("WHO", "WHAT", "WHEN", "WHERE", "WHY", "HOW")
+        )
+
+        with (
+            patch.object(main.news, "get_article", return_value=article),
+            patch.object(main, "_retrieve", return_value=[]),
+            patch.object(main.ask_story_research, "related_sources", return_value=[]),
+            patch.object(
+                main.ask_story_research,
+                "fetch_original_article_text",
+                return_value="Full article text.",
+            ),
+            patch.object(
+                main.ask_story,
+                "generate",
+                side_effect=[
+                    (introduction, "test-model"),
+                    (completion, "test-model"),
+                ],
+            ) as generate,
+            patch.object(main, "_save_story_turn", return_value="conversation-1"),
+        ):
+            result = _ask_result(main.ask(
+                main.AskIn(
+                    article_id="article-5w1h",
+                    messages=[main.Msg(
+                        role="user",
+                        content="Identify the 5 Ws and 1 H",
+                    )],
+                ),
+                uid=None,
+            ))
+
+        self.assertIn(introduction, result["reply"])
+        for label in ("WHO", "WHAT", "WHEN", "WHERE", "WHY", "HOW"):
+            self.assertIn(f"**{label}:**", result["reply"])
+        self.assertEqual(generate.call_count, 2)
 
     def test_sources_list_does_not_repeat_the_selected_story(self):
         article = {
@@ -798,13 +1982,13 @@ class AskStoryResearchTests(unittest.TestCase):
             patch.object(ask_story_research, "_google_news_candidates") as search,
             patch.object(ask_story_research, "_fetch_article_text") as fetch,
         ):
-            sources, _disclosure = ask_story_research.research_sources(
+            sources = ask_story_research.research_sources(
                 article,
                 "Find 1 source about Pax Silica",
                 related,
                 limit=1,
                 fetch_article_text=False,
-            )
+            )[0]
 
         search.assert_not_called()
         fetch.assert_not_called()
@@ -829,8 +2013,8 @@ class AskStoryResearchTests(unittest.TestCase):
 
         self.assertTrue(search.call_args_list)
         self.assertTrue(all(
-            call.kwargs["timeout"] <= 1.34
-            and call.kwargs["resolve_timeout"] <= 1.34
+            call.kwargs["timeout"] <= 1.67
+            and call.kwargs["resolve_timeout"] <= 1.67
             for call in search.call_args_list
         ))
 
@@ -939,11 +2123,11 @@ class AskStoryResearchTests(unittest.TestCase):
             search.call_args_list,
             [
                 call(
-                    "Pax Silica", limit=24, timeout=1.2, resolve_timeout=1.0
+                    "Pax Silica", limit=12, timeout=1.2, resolve_timeout=1.0
                 ),
                 call(
                     "Pax Silica Philippines",
-                    limit=24,
+                    limit=12,
                     timeout=1.2,
                     resolve_timeout=1.0,
                 ),
@@ -978,13 +2162,13 @@ class AskStoryResearchTests(unittest.TestCase):
             patch.object(ask_story_research, "_google_news_candidates", return_value=[]),
             patch.object(ask_story_research, "_fetch_article_text", return_value=""),
         ):
-            sources, _disclosure = ask_story_research.research_sources(
+            sources = ask_story_research.research_sources(
                 article,
                 "Find 5 sources about Pax Silica",
                 related,
                 limit=5,
                 fetch_article_text=False,
-            )
+            )[0]
 
         self.assertEqual(len(sources), 5)
         self.assertEqual(
@@ -1057,9 +2241,42 @@ class AskStoryResearchTests(unittest.TestCase):
         )
 
         self.assertIn("exact question, focus", system)
+        self.assertIn("interactive Journalism Coach", system)
+        self.assertIn("not only predefined examples or intents", system)
+        self.assertIn("code-switching, short fragments", system)
+        self.assertIn("journalism-guidance questions directly", system)
+        self.assertIn("never present a pitch as verified news", system)
         self.assertIn("do not claim 5-source research", system)
         self.assertIn("[S1]", system)
         self.assertIn("Only 2 sources were found.", system)
+
+    def test_story_prompt_guides_5w1h_and_missing_information_retrieval(self):
+        system = ask_story.story_system(
+            {"title": "Selected story", "url": "https://example.com"},
+            "The article text",
+            [{
+                "title": "Related report",
+                "source": "Trusted Publisher",
+                "url": "https://publisher.example/report",
+                "evidence": "The report names two participating schools.",
+            }],
+        )
+
+        self.assertIn("WHO", system)
+        self.assertIn("WHAT", system)
+        self.assertIn("WHEN and WHERE", system)
+        self.assertIn("WHY", system)
+        self.assertIn("HOW", system)
+        self.assertIn("analyze the selected article first", system)
+        self.assertIn("full text retrieved from the original article URL", system)
+        self.assertIn("Do not say an answer is unavailable until", system)
+        self.assertIn("The report names two participating schools.", system)
+        self.assertIn("complete retrieved article text as the primary evidence", system)
+        self.assertIn("let the headline define the scope", system)
+        self.assertIn("Supporting reports may corroborate the headline event", system)
+        self.assertIn("WHO:**, **WHAT:**, **WHEN:**, **WHERE:**, **WHY:**, and **HOW:**", system)
+        self.assertIn("**bold** labels", system)
+        self.assertIn("*italics* sparingly", system)
 
     def test_quick_ask_story_prompt_labels_cached_summary_as_incomplete(self):
         system = ask_story.story_system(
@@ -1071,6 +2288,92 @@ class AskStoryResearchTests(unittest.TestCase):
 
         self.assertIn("Cached article summary:\nCached summary text", system)
         self.assertIn("not the full article", system)
+        self.assertIn("never claim the full article omits a detail", system)
+        self.assertIn("MIRA attempts to retrieve the original article before answering", system)
+        self.assertIn("without asking them to paste the article", system)
+        self.assertIn("publisher may block access", system)
+        self.assertIn("paste the full text or a relevant excerpt", system)
+
+    def test_quick_ask_retries_original_article_when_only_summary_is_available(self):
+        article = {
+            "id": "selected-story",
+            "title": "Fugitive nabbed after 15 years",
+            "summary": "A fugitive was arrested in Surigao del Sur.",
+            "url": "https://news.google.com/rss/articles/article-token?oc=5",
+        }
+        with (
+            patch.object(main.news, "get_article", return_value=article),
+            patch.object(
+                main.news, "article_text", return_value=article["summary"]
+            ) as article_text,
+            patch.object(
+                main.ask_story_research,
+                "fetch_original_article_text",
+                return_value="The suspect was wanted for a specific crime.",
+            ) as fetch_original,
+            patch.object(main, "_retrieve", return_value=[]),
+            patch.object(main, "_ai_language_instruction", return_value=""),
+            patch.object(
+                main.ask_story,
+                "generate",
+                return_value=("The suspect was wanted for a specific crime.", "model"),
+            ) as generate,
+            patch.object(main, "_save_story_turn", return_value=None),
+        ):
+            main.ask(
+                main.AskIn(
+                    article_id="selected-story",
+                    messages=[main.Msg(role="user", content="What crime was committed?")],
+                ),
+                uid=None,
+            )
+
+        fetch_original.assert_called_once_with(article)
+        article_text.assert_not_called()
+        system = generate.call_args.args[1]
+        self.assertIn("Article text:\nThe suspect was wanted for a specific crime.", system)
+        self.assertNotIn("Cached article summary", system)
+
+    def test_ask_story_passes_long_retrieved_article_text_to_model(self):
+        article = {
+            "id": "greenleft-story",
+            "title": "Pax Silica: who benefits?",
+            "summary": "A short cached summary.",
+            "url": "https://www.greenleft.org.au/content/pax-silica",
+        }
+        full_article_text = "Article detail. " * 300
+        with (
+            patch.object(main.news, "get_article", return_value=article),
+            patch.object(
+                main.ask_story_research,
+                "fetch_original_article_text",
+                return_value=full_article_text,
+            ) as fetch_original,
+            patch.object(main.news, "article_text") as article_text,
+            patch.object(main, "_retrieve", return_value=[]),
+            patch.object(main, "_ai_language_instruction", return_value=""),
+            patch.object(
+                main.ask_story,
+                "generate",
+                return_value=("Article-grounded answer.", "model"),
+            ) as generate,
+            patch.object(main, "_save_story_turn", return_value=None),
+        ):
+            main.ask(
+                main.AskIn(
+                    article_id="greenleft-story",
+                    messages=[main.Msg(
+                        role="user",
+                        content="What does the article say about Pax Silica?",
+                    )],
+                ),
+                uid=None,
+            )
+
+        fetch_original.assert_called_once_with(article)
+        article_text.assert_not_called()
+        self.assertIn(full_article_text, generate.call_args.args[1])
+        self.assertNotIn("Cached article summary", generate.call_args.args[1])
 
 
 if __name__ == "__main__":

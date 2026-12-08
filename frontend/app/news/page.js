@@ -89,6 +89,9 @@ const SEARCH_CATEGORIES = [
   "Crime & Safety",
 ];
 
+const NEWS_IMAGE_FALLBACK_DELAY_MS = 1200;
+const IMAGE_ENRICHMENT_POLL_INTERVAL_MS = 2000;
+
 function StorySection({
   title,
   description,
@@ -102,6 +105,7 @@ function StorySection({
   loadingMore = false,
   totalCount = articles.length,
   loading = false,
+  imageFallbackDelayMs,
 }) {
   const [expanded, setExpanded] = useState(false);
   const { t } = useLanguage();
@@ -136,7 +140,7 @@ function StorySection({
         </div>
       </div>
       {articles.length ? (
-        <div className={layout === "list" ? "grid grid-cols-2 gap-2.5" : "grid gap-3 sm:grid-cols-2 xl:grid-cols-3"}>
+        <div className={layout === "list" ? "grid grid-cols-1 gap-2.5 sm:grid-cols-2" : "grid gap-3 sm:grid-cols-2 xl:grid-cols-3"}>
           {visibleArticles.map((article, index) => (
             <ArticleCard
               key={article.id}
@@ -145,6 +149,7 @@ function StorySection({
               onSave={onSave}
               compact={layout === "list"}
               priority={index === 0}
+              imageFallbackDelayMs={imageFallbackDelayMs}
             />
           ))}
         </div>
@@ -263,7 +268,7 @@ export default function Dashboard() {
         setError("");
         setLoading(true);
         try {
-          const entry = await getCachedNewsEntry("dashboard");
+          const entry = await getCachedNewsEntry("dashboard:v2");
           cachedDashboard = entry?.value || null;
           if (!cancelled && cachedDashboard) {
             setDashboard(cachedDashboard);
@@ -283,7 +288,7 @@ export default function Dashboard() {
               .some((article) => !article.image && !article.image_url);
             if (isNewsCacheFresh(entry, cacheCategory) && !reconnected.current) {
               if (cachedDashboard.image_enrichment_running) {
-                timer = setTimeout(() => load(true), 15000);
+                timer = setTimeout(() => load(true), IMAGE_ENRICHMENT_POLL_INTERVAL_MS);
                 return;
               }
               if (!cachedImagesMissing) {
@@ -326,7 +331,7 @@ export default function Dashboard() {
         setNextOffset(visibleResult.next_offset);
         setRefreshing(Boolean(visibleResult.refreshing));
         setUsingLocalCache(false);
-        putCachedNews("dashboard", visibleResult).catch((cacheError) => {
+        putCachedNews("dashboard:v2", visibleResult).catch((cacheError) => {
           console.warn("Could not update cached MIRA headlines:", cacheError);
         });
         for (const article of [
@@ -343,7 +348,7 @@ export default function Dashboard() {
           visibleResult.refreshing
             ? 1000
             : visibleResult.image_enrichment_running
-              ? 15000
+              ? IMAGE_ENRICHMENT_POLL_INTERVAL_MS
               : newsRefreshIntervalMs(cacheCategory),
         );
       } catch (e) {
@@ -396,23 +401,34 @@ export default function Dashboard() {
           if (cancelled) return;
           const articles = result.articles || [];
           const imagesById = new Map(
-            articles.filter((article) => article.image).map((article) => [article.id, article.image]),
+            articles
+              .filter((article) => article.image)
+              .map((article) => [article.id, {
+                image: article.image,
+                fallback: Boolean(article.image_fallback),
+              }]),
           );
           setSearchResults((current) => current.map((article) => {
-            const image = imagesById.get(article.id);
-            return image ? { ...article, image } : article;
+            const resolvedImage = imagesById.get(article.id);
+            return resolvedImage
+              ? { ...article, image: resolvedImage.image, image_fallback: resolvedImage.fallback }
+              : article;
           }));
           getCachedNews(cacheKey).then((cached) => {
             if (!cached) return;
             const cachedArticles = (cached.articles || []).map((article) => {
-              const image = imagesById.get(article.id);
-              return image ? { ...article, image } : article;
+              const resolvedImage = imagesById.get(article.id);
+              return resolvedImage
+                ? { ...article, image: resolvedImage.image, image_fallback: resolvedImage.fallback }
+                : article;
             });
             return putCachedNews(cacheKey, { ...cached, articles: cachedArticles });
           }).catch((cacheError) => {
             console.warn("Could not update cached MIRA search images:", cacheError);
           });
-          if (result.image_enrichment_running && articles.some((article) => !article.image)) {
+          if (result.image_enrichment_running && articles.some(
+            (article) => !article.image || article.image_fallback,
+          )) {
             imageRefreshTimer = setTimeout(refreshSearchImages, 2000);
           }
         })
@@ -457,7 +473,9 @@ export default function Dashboard() {
             console.warn("Could not cache a MIRA article:", cacheError);
           });
         }
-        if (result.image_enrichment_running && (result.articles || []).some((article) => !article.image)) {
+        if (result.image_enrichment_running && (result.articles || []).some(
+          (article) => !article.image || article.image_fallback,
+        )) {
           imageRefreshTimer = setTimeout(refreshSearchImages, 2000);
         }
       })
@@ -609,7 +627,7 @@ export default function Dashboard() {
     };
   }, [activeCategory, activeFeed, query, online]);
 
-  async function toggleSave(article) {
+  async function toggleSave(article, folderId = null) {
     try {
       if (saved.has(article.id)) {
         await api(`/api/favorites/${article.id}`, { method: "DELETE" });
@@ -619,12 +637,13 @@ export default function Dashboard() {
           return next;
         });
       } else {
-        await api("/api/favorites", { method: "POST", body: article });
+        await api("/api/favorites", { method: "POST", body: { ...article, folder_id: folderId } });
         setSaved((current) => new Set(current).add(article.id));
       }
     } catch (e) {
       if (e.status === 401) window.location.href = "/login";
-      else setError(t("Couldn’t update saved stories: {message}", { message: t(e.message) }));
+      setError(t("Couldn’t update saved stories: {message}", { message: t(e.message) }));
+      throw e;
     }
   }
 
@@ -707,7 +726,7 @@ export default function Dashboard() {
         };
         setDashboard(updatedDashboard);
         setNextOffset(result.next_offset);
-        putCachedNews("dashboard", updatedDashboard).catch((cacheError) => {
+        putCachedNews("dashboard:v2", updatedDashboard).catch((cacheError) => {
           console.warn("Could not update cached MIRA headlines:", cacheError);
         });
         for (const article of [...(result.latest || []), ...(result.trending || [])]) {
@@ -764,16 +783,27 @@ export default function Dashboard() {
     || dashboard.trending?.[0]
     || dashboard.latest?.[0]
     || null;
-  const hotNews = Array.from(
-    new Map([...(dashboard.trending || []), ...(dashboard.latest || [])].map((article) => [article.id, article])).values(),
-  ).slice(0, 10);
+  const hotNewsById = new Map();
+  for (const article of [...(dashboard.trending || []), ...(dashboard.latest || [])]) {
+    const existing = hotNewsById.get(article.id);
+    const image = article.image || article.image_url || existing?.image || existing?.image_url;
+    hotNewsById.set(article.id, existing ? { ...existing, ...article, image } : { ...article, image });
+  }
+  const hotNews = Array.from(hotNewsById.values())
+    .filter((article) => article.image)
+    .slice(0, 10);
 
   return (
     <div className="space-y-7">
       <section className="home-hero home-hero-showcase media-discovery-hero newsroom-hero-reuse glass" aria-labelledby="newsroom-title">
         <div className="home-hero-backdrop" aria-hidden="true">
           {heroArticle && (
-            <ArticleImage article={heroArticle} className="home-hero-image" priority />
+            <ArticleImage
+              article={heroArticle}
+              className="home-hero-image"
+              priority
+              fallbackDelayMs={NEWS_IMAGE_FALLBACK_DELAY_MS}
+            />
           )}
         </div>
         <div className="home-hero-copy">
@@ -783,7 +813,7 @@ export default function Dashboard() {
           </h1>
         </div>
         <div className="home-hero-actions">
-          <form className="home-search" role="search" onSubmit={search}>
+          <form id="mira-page-search" data-mira-page-search className="home-search" role="search" onSubmit={search}>
             <span aria-hidden="true">⌕</span>
             <input
               aria-label={t("Search titles, descriptions, people, locations, categories, or sources")}
@@ -934,6 +964,7 @@ export default function Dashboard() {
                 totalCount={searchTotal}
                 onLoadMore={searchNextOffset !== null ? loadMore : undefined}
                 loadingMore={loadingMore}
+                imageFallbackDelayMs={NEWS_IMAGE_FALLBACK_DELAY_MS}
                 empty="No stories match these search filters. Try another keyword or filter."
                 loading={loading}
               />
@@ -952,8 +983,14 @@ export default function Dashboard() {
                         {articles.map((article, index) => (
                           <li key={article.id}>
                             <span className="newsroom-hot-rank">{columnIndex * 5 + index + 1}</span>
-                            <ArticleImage article={article} className="newsroom-hot-image" />
-                            <Link href={`/story/${article.id}`} className="newsroom-hot-title">{article.title}</Link>
+                            <ArticleImage
+                              article={article}
+                              className="newsroom-hot-image"
+                              priority
+                              fallbackDelayMs={NEWS_IMAGE_FALLBACK_DELAY_MS}
+                              resolveMissingImage
+                            />
+                            <Link href={`/story?id=${encodeURIComponent(article.id)}`} className="newsroom-hot-title">{article.title}</Link>
                           </li>
                         ))}
                       </ol>
@@ -972,6 +1009,7 @@ export default function Dashboard() {
                 totalCount={dashboard.total}
                 onLoadMore={nextOffset !== null ? loadMore : undefined}
                 loadingMore={loadingMore}
+                imageFallbackDelayMs={NEWS_IMAGE_FALLBACK_DELAY_MS}
                 empty="No stories are available in this section right now."
                 loading={loading}
               />
@@ -1007,6 +1045,7 @@ export default function Dashboard() {
             }
             loadingMore={loadingMore}
             loading={categoryLoading}
+            imageFallbackDelayMs={NEWS_IMAGE_FALLBACK_DELAY_MS}
           />
           )}
       </>

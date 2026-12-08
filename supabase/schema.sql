@@ -133,10 +133,20 @@ as $$
   limit greatest(1, least(match_count, 1000));
 $$;
 
+create table if not exists favorite_folders (
+  id uuid primary key default gen_random_uuid(),
+  user_id uuid not null references auth.users(id) on delete cascade,
+  name text not null check (char_length(btrim(name)) between 1 and 60),
+  created_at timestamptz not null default now()
+);
+create unique index if not exists favorite_folders_user_name_idx
+  on favorite_folders (user_id, lower(name));
+
 create table if not exists favorites (
   user_id uuid references auth.users(id) on delete cascade,
   article_id text not null,
   title text, source text, url text, summary text,
+  folder_id uuid references favorite_folders(id) on delete set null,
   saved_at timestamptz default now(),
   primary key (user_id, article_id)
 );
@@ -233,6 +243,7 @@ alter table ask_story_usage enable row level security;
 alter table profiles enable row level security;
 alter table articles enable row level security;
 alter table favorites enable row level security;
+alter table favorite_folders enable row level security;
 alter table reading_history enable row level security;
 alter table search_history enable row level security;
 alter table projects enable row level security;
@@ -242,22 +253,42 @@ alter table messages enable row level security;
 drop policy if exists "public articles are readable" on articles;
 drop policy if exists "own profile" on profiles;
 drop policy if exists "own favorites" on favorites;
+drop policy if exists "own favorite folders" on favorite_folders;
 drop policy if exists "own history" on reading_history;
 drop policy if exists "own search history" on search_history;
 drop policy if exists "own projects" on projects;
 drop policy if exists "own conversations" on conversations;
 drop policy if exists "own messages" on messages;
 
-create policy "own profile" on profiles for all using (auth.uid() = id) with check (auth.uid() = id);
+create policy "own profile" on profiles for all
+  using (auth.uid() = id)
+  with check (auth.uid() = id);
 create policy "public articles are readable" on articles for select using (true);
-create policy "own favorites" on favorites for all using (auth.uid() = user_id) with check (auth.uid() = user_id);
-create policy "own history" on reading_history for all using (auth.uid() = user_id) with check (auth.uid() = user_id);
-create policy "own search history" on search_history for all using (auth.uid() = user_id) with check (auth.uid() = user_id);
-create policy "own projects" on projects for all using (auth.uid() = user_id) with check (auth.uid() = user_id);
-create policy "own conversations" on conversations for all using (auth.uid() = user_id) with check (auth.uid() = user_id);
+create policy "own favorites" on favorites for all
+  using (auth.uid() = user_id)
+  with check (auth.uid() = user_id);
+create policy "own favorite folders" on favorite_folders for all
+  using (auth.uid() = user_id)
+  with check (auth.uid() = user_id);
+create policy "own history" on reading_history for all
+  using (auth.uid() = user_id)
+  with check (auth.uid() = user_id);
+create policy "own search history" on search_history for all
+  using (auth.uid() = user_id)
+  with check (auth.uid() = user_id);
+create policy "own projects" on projects for all
+  using (auth.uid() = user_id)
+  with check (auth.uid() = user_id);
+create policy "own conversations" on conversations for all
+  using (auth.uid() = user_id)
+  with check (auth.uid() = user_id);
 create policy "own messages" on messages for all
-  using (exists (select 1 from conversations c where c.id = conversation_id and c.user_id = auth.uid()))
-  with check (exists (select 1 from conversations c where c.id = conversation_id and c.user_id = auth.uid()));
+  using (
+    exists (select 1 from conversations c where c.id = conversation_id and c.user_id = auth.uid())
+  )
+  with check (
+    exists (select 1 from conversations c where c.id = conversation_id and c.user_id = auth.uid())
+  );
 
 -- Create a profile automatically when someone signs up.
 create or replace function public.handle_new_user()

@@ -17,7 +17,7 @@ function WelcomeIntroduction({ onClose, replayKey, t }) {
         <div className="research-welcome-copy">
           <p className="label">{t("Your research companion")}</p>
           <h2 id="research-welcome-title" className="research-welcome-title">
-            Hello, I&apos;m <span className="research-welcome-name">MIRA!</span>
+            {t("Hello, I'm")} <span className="research-welcome-name">MIRA!</span>
           </h2>
           <p className="research-welcome-description">
             {t("I’m here to help you explore stories, verify information, and shape your ideas into thoughtful journalism. Ask a question, follow a lead, or start with a blank page—we’ll work through it together.")}
@@ -60,6 +60,7 @@ export default function ChatPage() {
   const [selectedConversation, setSelectedConversation] = useState(null);
   const [chatMessages, setChatMessages] = useState([]);
   const [chatKey, setChatKey] = useState(0);
+  const [hydratedStorageKey, setHydratedStorageKey] = useState(null);
   const [projectTitle, setProjectTitle] = useState("");
   const [creatingProject, setCreatingProject] = useState(false);
   const [sidebarError, setSidebarError] = useState("");
@@ -69,6 +70,8 @@ export default function ChatPage() {
   const [historyOpen, setHistoryOpen] = useState(false);
   const [projectsOpen, setProjectsOpen] = useState(false);
   const actionsRef = useRef(null);
+  const openedQueryConversation = useRef(null);
+  const chatStorageKey = `mira.active-chat.v1:${user?.id || "guest"}`;
 
   useEffect(() => {
     if (!actionsOpen && !historyOpen && !projectsOpen) return undefined;
@@ -140,6 +143,41 @@ export default function ChatPage() {
     setWelcomeIsFirst(isFirstVisit);
     setShowWelcome(isFirstVisit);
   }, [user?.id, welcomeChecked, t]);
+
+  useEffect(() => {
+    if (!welcomeChecked) return;
+    let saved = null;
+    try {
+      saved = JSON.parse(window.sessionStorage.getItem(chatStorageKey) || "null");
+    } catch (error) {
+      console.warn("Could not restore the active MIRA chat from this browser session.", error);
+    }
+
+    if (saved && typeof saved === "object") {
+      setActiveProjectId(saved.projectId || null);
+      setSelectedConversation(saved.conversation || null);
+      setChatMessages(Array.isArray(saved.messages) ? saved.messages : []);
+    } else {
+      setActiveProjectId(null);
+      setSelectedConversation(null);
+      setChatMessages([]);
+    }
+    setChatKey((key) => key + 1);
+    setHydratedStorageKey(chatStorageKey);
+  }, [chatStorageKey, welcomeChecked]);
+
+  useEffect(() => {
+    if (!welcomeChecked || hydratedStorageKey !== chatStorageKey) return;
+    try {
+      window.sessionStorage.setItem(chatStorageKey, JSON.stringify({
+        projectId: activeProjectId,
+        conversation: selectedConversation,
+        messages: chatMessages.map(({ role, content }) => ({ role, content })),
+      }));
+    } catch (error) {
+      console.warn("Could not save the active MIRA chat to this browser session.", error);
+    }
+  }, [activeProjectId, chatMessages, chatStorageKey, hydratedStorageKey, selectedConversation, welcomeChecked]);
 
   function replayWelcome() {
     closingWelcome.current = false;
@@ -245,6 +283,19 @@ export default function ChatPage() {
     }
   }
 
+  useEffect(() => {
+    if (!welcomeChecked || hydratedStorageKey !== chatStorageKey) return;
+    const conversationId = new URLSearchParams(window.location.search).get("conversation");
+    if (!conversationId || openedQueryConversation.current === conversationId) return;
+    openedQueryConversation.current = conversationId;
+    window.history.replaceState(null, "", window.location.pathname);
+    openConversation({ id: conversationId });
+  }, [chatStorageKey, hydratedStorageKey, welcomeChecked]);
+
+  const handleMessagesChange = useCallback((messages) => {
+    setChatMessages(messages.map(({ role, content }) => ({ role, content })));
+  }, []);
+
   const activeProject = projects.find((project) => project.id === activeProjectId);
   const dateLocale = language === "fil" ? "fil-PH" : language === "ceb" ? "ceb-PH" : "en-US";
 
@@ -262,7 +313,7 @@ export default function ChatPage() {
             {sidebarError}
           </p>
         )}
-        <header className="relative mb-4 flex flex-col gap-3 border-b border-white/10 pb-3 sm:flex-row sm:items-start sm:justify-between">
+        <header className={`research-chat-header relative mb-4 flex flex-col gap-3 border-b border-white/10 pb-3 sm:flex-row sm:items-start sm:justify-between ${chatMessages.length ? "has-messages" : ""}`}>
           <div className="min-w-0 flex-1 pl-14">
             <div className="research-header-intro flex min-w-0 items-center gap-3 sm:gap-4">
               <div className="grid h-14 w-14 shrink-0 place-items-center rounded-2xl border border-mira-blue-light/20 bg-white/[.04] p-1 sm:h-16 sm:w-16">
@@ -287,7 +338,7 @@ export default function ChatPage() {
               </div>
             </div>
           </div>
-          <button type="button" className="btn-ghost shrink-0 self-start" onClick={replayWelcome}>
+          <button type="button" className="research-watch-introduction btn-ghost shrink-0 self-start" onClick={replayWelcome}>
             {t("Watch Introduction")}
           </button>
           <div className="absolute left-0 top-0 z-30" ref={actionsRef}>
@@ -481,13 +532,21 @@ export default function ChatPage() {
           initialMessages={chatMessages}
           enableAttachments
           fill
-          onConversationUpdate={refreshSidebar}
-          intro={t("Hi, I’m MIRA. Ask me about current events or journalism, request a newspaper-style article draft, or attach an image for analysis. For factual claims, I’ll provide relevant source links when available.")}
+          onConversationUpdate={(conversationId, title) => {
+            if (conversationId) {
+              setSelectedConversation((current) => current?.id === conversationId
+                ? { ...current, title: current.title || title }
+                : { id: conversationId, title });
+            }
+            refreshSidebar();
+          }}
+          onMessagesChange={handleMessagesChange}
+          intro={t("Hi, I’m MIRA. Ask me about current events or journalism, request an article and I’ll research relevant sources for you, or attach an image for analysis. For factual claims, I’ll provide relevant source links when available.")}
           placeholder={t("Ask a question, request an article, paste a draft, or attach an image…")}
           suggestions={[
             "How do I verify a viral claim?",
             "Help me outline a feature story",
-            "Draft a newspaper-style article about a topic using verified facts and sources",
+            "Research a topic, find at least five credible sources, and draft a newspaper-style article with citations",
             "Explain the inverted pyramid",
           ].map((suggestion) => t(suggestion))}
         />

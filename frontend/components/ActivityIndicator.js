@@ -2,9 +2,11 @@
 
 import { useEffect, useRef, useState } from "react";
 import { usePathname } from "next/navigation";
+import { useLanguage } from "@/components/LanguageProvider";
 
 export default function ActivityIndicator() {
   const pathname = usePathname();
+  const { t } = useLanguage();
   const [active, setActive] = useState(false);
   const timeoutRef = useRef(null);
 
@@ -53,9 +55,9 @@ export default function ActivityIndicator() {
   }, []);
 
   return active ? (
-    <div className="mira-activity-overlay" role="status" aria-live="polite" aria-label="Loading">
+    <div className="mira-activity-overlay" role="status" aria-live="polite" aria-label={t("Loading")}>
       <div className="mira-loading-spinner" aria-hidden="true" />
-      <span>Loading…</span>
+      <span>{t("Loading…")}</span>
     </div>
   ) : null;
 }

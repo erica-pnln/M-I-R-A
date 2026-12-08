@@ -57,6 +57,7 @@ _GOOGLE_IMAGE_TIMESTAMP = re.compile(r'data-n-a-ts="([^"]+)"')
 _TRACKING_PARAMS = {"fbclid", "gclid", "mc_cid", "mc_eid", "ocid"}
 logger = logging.getLogger(__name__)
 _SEARCH_CACHE_TTL = 300
+_SEARCH_ERROR_CACHE_TTL = 30
 _search_cache: dict[tuple, tuple[float, list[dict], list[dict]]] = {}
 _search_cache_lock = threading.Lock()
 _GENERIC_IMAGE_REUSE_LIMIT = 10
@@ -163,6 +164,34 @@ class _ImageParser(HTMLParser):
 
 def _clean(text: str | None) -> str:
     return re.sub(r"\s+", " ", unescape(_TAG.sub(" ", text or ""))).strip()
+
+
+def _clean_feed_headline(text: str | None, summary: str | None = None) -> str:
+    headline = _clean(text)
+    if not headline:
+        return headline
+
+    headline = re.sub(r"\s+(?:[-|–]\s*)?(?:Facebook|Inquirer\.net|Rappler|pageone\.ph)\s*$", "", headline, flags=re.I)
+    headline = re.sub(r"^Philippine News Agency\.?\s*\.?\s*", "", headline, flags=re.I)
+    headline = re.sub(r"\s*\((?:[^()]*)\)\s*$", "", headline).strip()
+
+    if len(headline) <= 160:
+        return headline
+
+    for marker in (" due to ", " because ", " following ", " after ", " as of "):
+        marker_index = headline.lower().find(marker)
+        if marker_index >= 30:
+            candidate = headline[:marker_index].strip(" -,:;")
+            if 30 <= len(candidate) <= 180:
+                return candidate
+
+    sentence_match = re.match(r"(.+?[.!?])(?:\s|$)", headline)
+    if sentence_match:
+        sentence = sentence_match.group(1).strip()
+        if len(sentence) <= 180:
+            return sentence
+
+    return headline[:177].rsplit(" ", 1)[0].rstrip(" -,:;") + "..."
 
 
 def _canonical_url(url: str) -> str | None:
@@ -346,6 +375,30 @@ def _google_article_id(article_url: str) -> str | None:
     return path[-1] or None
 
 
+def _is_google_news_thumbnail(article: dict) -> bool:
+    if not _google_article_id(str(article.get("url") or "")):
+        return False
+    image = article.get("image") or article.get("image_url")
+    if not image:
+        return False
+    try:
+        hostname = (urlsplit(image).hostname or "").lower().rstrip(".")
+    except ValueError:
+        return False
+    return hostname == "news.google.com" or hostname == "googleusercontent.com" or hostname.endswith(
+        ".googleusercontent.com"
+    )
+
+
+def _is_google_news_logo(article: dict) -> bool:
+    if not _is_google_news_thumbnail(article):
+        return False
+    image = str(article.get("image") or article.get("image_url") or "").lower()
+    return any(marker in image for marker in (
+        "google-news-logo", "google_logo", "google-logo", "googlelogo", "favicon",
+    ))
+
+
 def _google_article_signature(
     article_url: str, *, timeout: float = 10,
 ) -> tuple[str, str, str] | None:
@@ -519,19 +572,50 @@ def _article_page_image(article_url: str) -> str | None:
     return _parsed_image(parser, str(response.url))
 
 
+def _cached_peer_image(article_url: str, exclude_id: str | None = None) -> str | None:
+    canonical_url = _canonical_url(article_url)
+    if not canonical_url:
+        return None
+    for candidate in _cache["items"]:
+        if candidate.get("id") == exclude_id:
+            continue
+        if _canonical_url(candidate.get("url") or "") != canonical_url:
+            continue
+        image = candidate.get("image") or candidate.get("image_url")
+        if image:
+            return image
+    return None
+
+
 def _page_image(article: dict) -> str | None:
     article_url = article["url"]
-    image = _article_page_image(article_url)
-    if image or not _google_article_id(article_url):
-        return image
-    decoded_url = _decode_google_news_urls([article_url]).get(article_url)
-    return _article_page_image(decoded_url) if decoded_url else None
+    if _google_article_id(article_url):
+        decoded_url = _decode_google_news_urls([article_url]).get(article_url)
+        if not decoded_url:
+            return None
+        article_url = decoded_url
+    return _cached_peer_image(article_url, article.get("id")) or _article_page_image(article_url)
 
 
 def _enrich_missing_images(
     items: list[dict], *, resolve_google_urls: bool = True
 ) -> None:
     images_by_url = {}
+
+    def remember_image(article: dict, image: str) -> dict:
+        article["image"] = image
+        article["image_fallback"] = False
+        article_id = article["id"]
+        cached_article = _by_id.get(article_id)
+        if cached_article is not None and cached_article is not article:
+            cached_article["image"] = image
+            cached_article["image_fallback"] = False
+        for cached_article in _cache["items"]:
+            if cached_article.get("id") == article_id and cached_article is not article:
+                cached_article["image"] = image
+                cached_article["image_fallback"] = False
+        return {"id": article_id, "image_url": image}
+
     for article in items:
         image = article.get("image") or article.get("image_url")
         canonical_url = _canonical_url(article.get("url") or "")
@@ -549,7 +633,9 @@ def _enrich_missing_images(
                 _image_attempts.pop(url, None)
             for article in items:
                 url = article.get("url")
-                if article.get("image") or not url or url in _image_attempts:
+                if (
+                    article.get("image") and not article.get("image_fallback")
+                ) or not url or url in _image_attempts:
                     continue
                 _image_attempts[url] = now
                 candidates.append(article)
@@ -569,8 +655,7 @@ def _enrich_missing_images(
             direct_url = decoded_urls.get(article["url"])
             peer_image = images_by_url.get(_canonical_url(direct_url or ""))
             if peer_image:
-                article["image"] = peer_image
-                found.append({"id": article["id"], "image_url": peer_image})
+                found.append(remember_image(article, peer_image))
             else:
                 to_fetch.append(article)
 
@@ -590,8 +675,7 @@ def _enrich_missing_images(
                     logger.exception("Could not extract article image for %s", article.get("url"))
                     continue
                 if image:
-                    article["image"] = image
-                    found.append({"id": article["id"], "image_url": image})
+                    found.append(remember_image(article, image))
                     direct_url = decoded_urls.get(article["url"], article["url"])
                     canonical_url = _canonical_url(direct_url)
                     if canonical_url:
@@ -628,7 +712,9 @@ def _schedule_image_enrichment(
     requested_items = _cache["items"] if items is None else items
     with _image_enrichment_lock:
         for article in requested_items:
-            if article.get("image") or not article.get("url"):
+            if (
+                article.get("image") and not article.get("image_fallback")
+            ) or not article.get("url"):
                 continue
             key = str(article.get("id") or article["url"])
             _image_enrichment_pending[key] = (article, resolve_google_urls)
@@ -703,7 +789,7 @@ async def _pull(client: httpx.AsyncClient, feed: dict) -> tuple[list[dict], str 
         ) or feed["source"]
         items.append({
             "id": hashlib.sha1(url.encode()).hexdigest()[:16],
-            "title": _clean(e.get("title")),
+            "title": _clean_feed_headline(e.get("title"), e.get("summary")),
             "summary": _clean(e.get("summary"))[:500],
             "source": publisher,
             "section": feed["section"],
@@ -764,6 +850,8 @@ def _public_article(article: dict) -> dict:
         "collected_at": article.get("collected_at"),
         "author": article.get("author"),
     }
+    if _is_google_news_thumbnail(public_article):
+        public_article["image_fallback"] = True
     media = classify_news_source(article.get("source"))
     if media:
         public_article["media"] = media
@@ -905,6 +993,21 @@ def _article_matches_topic(article: dict, topic: str) -> bool:
 
 
 def _publish(items: list[dict], at: float | None = None) -> None:
+    for article in items:
+        if not _is_google_news_thumbnail(article):
+            article.pop("image_fallback", None)
+            continue
+        if not _is_google_news_logo(article):
+            article["image_fallback"] = True
+            continue
+        article["image"] = None
+        if "image_url" in article:
+            article["image_url"] = None
+        article.pop("image_fallback", None)
+        if url := article.get("url"):
+            with _image_state_lock:
+                _image_attempts.pop(url, None)
+
     image_counts = Counter(
         image
         for article in items
@@ -1184,6 +1287,11 @@ def _ensure_cached() -> None:
         start_refresh_background()
 
 
+def cached_articles() -> list[dict]:
+    """Return fetched in-memory news without starting a refresh."""
+    return list(_cache["items"])
+
+
 def list_articles(
     section: str | None,
     q: str | None,
@@ -1242,7 +1350,9 @@ def search_discovery(
     sort: str = "relevance",
     limit: int = 50,
     offset: int = 0,
-    timeout_seconds: float = 5.0,
+    timeout_seconds: float = 10.0,
+    load_archive: bool = True,
+    use_semantic_search: bool = True,
 ) -> dict:
     """Search the saved archive and query a public news RSS search independently of Trending."""
     if period not in {"all", "latest", "historical"}:
@@ -1270,22 +1380,27 @@ def search_discovery(
     )
     cache_key = (
         rss_query.casefold(), section, scope, topic.casefold() if topic else None,
+        load_archive, use_semantic_search,
         period, effective_start, effective_end, timeout_seconds,
     )
     now = time.monotonic()
     with _search_cache_lock:
         cached = _search_cache.get(cache_key)
-        if cached and now - cached[0] < _SEARCH_CACHE_TTL:
+        cache_ttl = (
+            _SEARCH_ERROR_CACHE_TTL if cached and cached[2] else _SEARCH_CACHE_TTL
+        )
+        if cached and now - cached[0] < cache_ttl:
             candidates, source_errors = cached[1], cached[2]
         else:
             candidates, source_errors = [], []
 
-    if not cached or now - cached[0] >= _SEARCH_CACHE_TTL:
-        try:
-            _load_stored_once(force=True)
-        except Exception:
-            logger.exception("Could not load the historical news archive before search")
-        candidates = list(_cache["items"])
+    if not cached or now - cached[0] >= cache_ttl:
+        if load_archive:
+            try:
+                _load_stored_once(force=True)
+            except Exception:
+                logger.exception("Could not load the historical news archive before search")
+        candidates = list(_cache["items"]) if load_archive else []
         archive_exact_match = False
         if (
             candidates
@@ -1331,7 +1446,7 @@ def search_discovery(
             "url": query_url,
             "max_items": 100,
             "timeout_seconds": timeout_seconds,
-            "retries": 0,
+            "retries": 1,
         }
         try:
             if archive_exact_match:
@@ -1339,7 +1454,7 @@ def search_discovery(
             else:
                 results = asyncio.run(_pull_feeds([feed]))
                 discovered, error = results[0]
-            if error:
+            if error and error != "Feed returned no entries":
                 source_errors = [{"source": feed["source"], "error": error}]
             if discovered:
                 collected_at = datetime.now(timezone.utc).isoformat()
@@ -1418,14 +1533,24 @@ def search_discovery(
         intent["query"], searchable, limit=1
     )
     ranking_limit = min(len(searchable), max(limit, offset + limit))
-    if sort != "relevance" or philippines_query:
+    if sort != "relevance":
         ranking_limit = len(searchable)
-    ranked, search_mode = hybrid_search(
-        corrected_query or intent["query"],
-        searchable,
-        limit=ranking_limit,
-        use_vector_store=False,
-    )
+    elif philippines_query:
+        ranking_limit = min(len(searchable), max(100, offset + limit))
+    if use_semantic_search:
+        ranked, search_mode = hybrid_search(
+            corrected_query or intent["query"],
+            searchable,
+            limit=ranking_limit,
+            use_vector_store=False,
+        )
+    else:
+        ranked, _ = fast_search(
+            corrected_query or intent["query"],
+            searchable,
+            limit=ranking_limit,
+        )
+        search_mode = "bm25"
     for article in ranked:
         article.pop("search_metadata", None)
         article.pop("text", None)
@@ -1441,7 +1566,9 @@ def search_discovery(
     missing_images = [
         _by_id[article["id"]]
         for article in page
-        if not article.get("image") and article.get("id") in _by_id
+        if (
+            not article.get("image") or article.get("image_fallback")
+        ) and article.get("id") in _by_id
     ]
     _schedule_image_enrichment(missing_images, resolve_google_urls=False)
     for article in page:
@@ -1472,7 +1599,12 @@ def _article_date(article: dict) -> datetime | None:
     return parsed.replace(tzinfo=timezone.utc) if parsed.tzinfo is None else parsed
 
 
-def get_article(article_id: str, *, enrich_image: bool = True) -> dict | None:
+def get_article(
+    article_id: str,
+    *,
+    enrich_image: bool = True,
+    retry_image: bool = False,
+) -> dict | None:
     article = _by_id.get(article_id)
     if article is None:
         if sb is not None:
@@ -1493,10 +1625,17 @@ def get_article(article_id: str, *, enrich_image: bool = True) -> dict | None:
         if article is None:
             start_refresh_background()
             return None
+    if _is_google_news_logo(article):
+        article["image"] = None
+        if "image_url" in article:
+            article["image_url"] = None
+        article.pop("image_fallback", None)
     if enrich_image and article and not article.get("image"):
         url = article.get("url")
         if url:
             with _image_state_lock:
+                if retry_image:
+                    _image_attempts.pop(url, None)
                 attempted = url in _image_attempts
                 if not attempted:
                     _image_attempts[url] = time.time()

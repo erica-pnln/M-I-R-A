@@ -19,6 +19,7 @@ logger = logging.getLogger(__name__)
 _health_lock = threading.Lock()
 _cooldowns: dict[str, float] = {}
 _TIMEOUT_SECONDS = max(1.0, float(os.getenv("AI_REQUEST_TIMEOUT_SECONDS", "30")))
+_DEFAULT_HF_MODEL = "CohereLabs/tiny-aya-global"
 _http_client_lock = threading.Lock()
 _http_client: httpx.Client | None = None
 _usage_schema_warning_logged = False
@@ -190,26 +191,40 @@ def configured_models() -> list[ModelSpec]:
             "HF_BASE_URL", "https://router.huggingface.co/v1"
         ).strip().rstrip("/")
         hf_tasks = _all_tasks()
-        specs.append(ModelSpec(
-            "huggingface",
-            os.getenv("HF_MODEL", "CohereLabs/tiny-aya-global").strip(),
-            hf_key,
-            hf_base,
-            hf_tasks,
-            False,
-            _priority("huggingface", 0),
-            cost_per_1k_tokens=_cost(
-                os.getenv("HF_MODEL_COST_PER_1K_TOKENS"),
-                "HF_MODEL_COST_PER_1K_TOKENS",
-            ),
-        ))
+        hf_model = os.getenv("HF_MODEL", _DEFAULT_HF_MODEL).strip() or _DEFAULT_HF_MODEL
+        hf_fallbacks = [
+            item.strip()
+            for item in os.getenv("HF_FALLBACK_MODELS", "").split(",")
+            if item.strip()
+        ]
+        if hf_model != _DEFAULT_HF_MODEL:
+            hf_fallbacks.append(_DEFAULT_HF_MODEL)
+        hf_models = list(dict.fromkeys([hf_model, *hf_fallbacks]))
+        for index, model in enumerate(hf_models):
+            specs.append(ModelSpec(
+                "huggingface",
+                model,
+                hf_key,
+                hf_base,
+                hf_tasks,
+                False,
+                _priority("huggingface", index),
+                cost_per_1k_tokens=_cost(
+                    os.getenv(
+                        "HF_MODEL_COST_PER_1K_TOKENS"
+                        if index == 0 else "HF_FALLBACK_MODEL_COST_PER_1K_TOKENS"
+                    ),
+                    "HF_MODEL_COST_PER_1K_TOKENS"
+                    if index == 0 else "HF_FALLBACK_MODEL_COST_PER_1K_TOKENS",
+                ),
+            ))
         vision_model = os.getenv(
             "HF_VISION_MODEL", "Qwen/Qwen2.5-VL-7B-Instruct"
         ).strip()
-        if vision_model:
+        if vision_model and vision_model not in hf_models:
             specs.append(ModelSpec(
                 "huggingface", vision_model, hf_key, hf_base, hf_tasks, True,
-                _priority("huggingface", 1),
+                _priority("huggingface", len(hf_models)),
                 cost_per_1k_tokens=_cost(
                     os.getenv("HF_VISION_MODEL_COST_PER_1K_TOKENS"),
                     "HF_VISION_MODEL_COST_PER_1K_TOKENS",

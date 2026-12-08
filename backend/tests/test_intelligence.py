@@ -1,10 +1,12 @@
 import asyncio
 import json
 import re
+import time
 import unittest
+from collections import OrderedDict
 from io import BytesIO
 from datetime import date, datetime, timedelta, timezone
-from threading import Event
+from threading import Event, Thread
 from time import monotonic, sleep
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -13,10 +15,23 @@ import numpy as np
 import httpx
 from PIL import Image
 from fastapi import UploadFile
+from fastapi.responses import StreamingResponse
 from postgrest.exceptions import APIError
 from starlette.datastructures import Headers
 
 from app import ai, config, feeds, intelligence, main, news, search_intelligence
+
+
+def _chat_payload(response: object) -> dict:
+    if not isinstance(response, dict):
+        raise AssertionError("Expected a non-streaming chat response.")
+    return response
+
+
+def _streaming_response(response: object) -> StreamingResponse:
+    if not isinstance(response, StreamingResponse):
+        raise AssertionError("Expected a streaming chat response.")
+    return response
 
 
 def articles_for_topics():
@@ -190,13 +205,17 @@ class IntelligenceTests(unittest.TestCase):
         archived = supabase.table.return_value.upsert.call_args.args[0]
         self.assertEqual(archived[0]["source"], "Rappler")
         self.assertEqual(archived[0]["author"], "News Desk")
-        feed_url = pull_feeds.await_args.args[0][0]["url"]
+        feed_call = pull_feeds.await_args
+        if feed_call is None:
+            raise AssertionError("Expected search_discovery to fetch a live feed.")
+        feed_request = feed_call.args[0][0]
+        feed_url = feed_request["url"]
         self.assertIn("after%3A2024-01-01", feed_url)
         self.assertIn("before%3A2025-01-01", feed_url)
-        self.assertEqual(pull_feeds.await_args.args[0][0]["timeout_seconds"], 5)
-        self.assertEqual(pull_feeds.await_args.args[0][0]["retries"], 0)
+        self.assertEqual(feed_request["timeout_seconds"], 10)
+        self.assertEqual(feed_request["retries"], 1)
 
-    def test_search_discovery_falls_back_to_archive_when_live_rss_has_no_results(self):
+    def test_search_discovery_treats_empty_live_results_as_a_normal_no_match(self):
         archived = {
             "id": "archived-duterte",
             "title": "Duterte war on drugs investigation",
@@ -228,10 +247,65 @@ class IntelligenceTests(unittest.TestCase):
             result = news.search_discovery("Duterte war on drugs", period="historical")
 
         self.assertEqual([item["id"] for item in result["articles"]], ["archived-duterte"])
-        self.assertEqual(
-            result["source_errors"],
-            [{"source": "Google News Search", "error": "Feed returned no entries"}],
-        )
+        self.assertEqual(result["source_errors"], [])
+
+    def test_fast_search_discovery_skips_blocking_archive_load(self):
+        with (
+            patch.dict(news._cache, {"items": [{"id": "cached"}], "stored_loaded": False}),
+            patch.dict(news._search_cache, {}, clear=True),
+            patch.object(news, "_load_stored_once") as load_stored,
+            patch.object(news, "sb", None),
+            patch.object(news, "_schedule_image_enrichment"),
+            patch.object(
+                news,
+                "_pull_feeds",
+                new=AsyncMock(return_value=[([], "Feed returned no entries")]),
+            ),
+            patch.object(news, "fast_search", return_value=([], None)),
+            patch.object(news, "hybrid_search", return_value=([], "empty")) as semantic_search,
+        ):
+            result = news.search_discovery(
+                "current news",
+                load_archive=False,
+                use_semantic_search=False,
+            )
+
+        load_stored.assert_not_called()
+        semantic_search.assert_not_called()
+        self.assertEqual(result["corpus_size"], 0)
+
+    def test_search_discovery_retries_live_source_after_short_error_cache(self):
+        clock = {"now": 0}
+        with (
+            patch.dict(news._cache, {"items": [], "stored_loaded": True}),
+            patch.dict(news._by_id, {}, clear=True),
+            patch.dict(news._search_cache, {}, clear=True),
+            patch.object(news, "sb", None),
+            patch.object(news, "_load_stored_once"),
+            patch.object(news, "_schedule_image_enrichment"),
+            patch.object(news, "hybrid_search", return_value=([], "bm25")),
+            patch.object(
+                news,
+                "_pull_feeds",
+                new=AsyncMock(side_effect=[
+                    [([], "temporary source failure")],
+                    [([], None)],
+                ]),
+            ) as pull_feeds,
+            patch.object(
+                news.time, "monotonic", side_effect=lambda: clock["now"]
+            ),
+        ):
+            first = news.search_discovery("temporary source error")
+            clock["now"] = news._SEARCH_ERROR_CACHE_TTL - 1
+            cached = news.search_discovery("temporary source error")
+            clock["now"] = news._SEARCH_ERROR_CACHE_TTL + 1
+            retried = news.search_discovery("temporary source error")
+
+        self.assertTrue(first["source_errors"])
+        self.assertTrue(cached["source_errors"])
+        self.assertFalse(retried["source_errors"])
+        self.assertEqual(pull_feeds.await_count, 2)
 
     def test_search_discovery_filters_and_paginates_historical_archive_results(self):
         archived = [
@@ -359,17 +433,31 @@ class IntelligenceTests(unittest.TestCase):
         }
         self.assertEqual(news._public_article(article)["summary"], "News & reporting")
 
+    def test_feed_headline_removes_description_and_platform_suffixes(self):
+        description = (
+            "The local government unit of Lianga in Surigao del Sur, through "
+            "Executive Order No. 70, activates the Municipal Emergency Operations "
+            "Center due to continuous heavy rainfall the past 24 hours."
+        )
+        self.assertEqual(
+            news._clean_feed_headline(f"{description} - Facebook"),
+            "The local government unit of Lianga in Surigao del Sur, through "
+            "Executive Order No. 70, activates the Municipal Emergency Operations Center",
+        )
+
     def test_empty_cors_configuration_uses_local_development_origins(self):
         self.assertEqual(config._cors_origins(""), [
             "http://localhost:3000",
             "http://127.0.0.1:3000",
+            "http://localhost:3001",
+            "http://127.0.0.1:3001",
         ])
         self.assertEqual(config._cors_origins("https://mira.example"), ["https://mira.example"])
 
     def test_retired_gemini_flash_model_is_upgraded(self):
         self.assertEqual(
             config._gemini_model("GEMINI_MODEL", "gemini-2.5-flash"),
-            "gemini-3.5-flash",
+            config.DEFAULT_GEMINI_MODEL,
         )
 
     def test_missing_projects_table_returns_migration_instructions(self):
@@ -493,12 +581,16 @@ class IntelligenceTests(unittest.TestCase):
         self.assertNotIn("ai_language", result)
 
     def test_profile_preferences_reject_unsupported_languages(self):
-        for field in ("system_language", "ai_language"):
+        invalid_preferences = (
+            ("system_language", main.PreferencesIn(system_language="es")),
+            ("ai_language", main.PreferencesIn(ai_language="es")),
+        )
+        for field, preferences in invalid_preferences:
             with self.subTest(field=field):
                 with patch.object(main, "_need_db"):
                     with self.assertRaises(main.HTTPException) as raised:
                         main.update_preferences(
-                            main.PreferencesIn(**{field: "es"}),
+                            preferences,
                             uid="user-1",
                         )
                 self.assertEqual(raised.exception.status_code, 422)
@@ -542,6 +634,7 @@ class IntelligenceTests(unittest.TestCase):
 
         self.assertIn("Respond in Filipino (Tagalog).", instruction)
         self.assertIn("natural, contemporary Filipino", instruction)
+        self.assertIn("all MIRA-authored explanations, analysis, headings, and summaries in Filipino", instruction)
 
     def test_ai_language_instruction_is_independent_of_system_language(self):
         with patch.object(
@@ -553,6 +646,20 @@ class IntelligenceTests(unittest.TestCase):
         profile_data.assert_called_once_with("user-1", "ai_language")
         self.assertIn("Respond in Cebuano (Bisaya).", instruction)
         self.assertIn("natural Cebuano/Bisaya grammar and expressions", instruction)
+        self.assertIn("all MIRA-authored explanations, analysis, headings, and summaries in Cebuano/Bisaya", instruction)
+
+    def test_ai_language_instruction_preserves_existing_english_behavior(self):
+        with patch.object(main, "_profile_data", return_value={"ai_language": "en"}):
+            instruction = main._ai_language_instruction("user-1")
+
+        self.assertEqual(
+            instruction,
+            "Respond in English. Use clear, natural English. Preserve factual accuracy, depth, research quality, "
+            "and journalistic standards. Keep proper names, official titles, technical terms, "
+            "source titles, URLs, and important quotations accurate; do not translate quoted source "
+            "text when the original wording matters. Preserve any required output schema and its "
+            "field names, translating only natural-language values.",
+        )
 
     def test_profile_preferences_reject_more_than_three_journalism_fields(self):
         body = main.PreferencesIn(
@@ -688,31 +795,45 @@ class IntelligenceTests(unittest.TestCase):
         )
         self.assertIn("/rss/articles/article-token?", get.call_args.args[0])
 
-    def test_google_news_story_uses_public_thumbnail_before_publisher_fallback(self):
+    def test_google_news_story_uses_publisher_photo_instead_of_google_thumbnail(self):
         google_url = "https://news.google.com/rss/articles/article-token?oc=5"
+        publisher_url = "https://publisher.example.test/story"
         response = SimpleNamespace(
             headers={"content-type": "text/html"},
-            url=google_url,
-            text='<meta property="og:image" content="https://lh3.googleusercontent.com/story-photo">',
+            url=publisher_url,
+            text='<meta property="og:image" content="https://cdn.example.test/story-photo.jpg">',
             raise_for_status=lambda: None,
         )
-        with patch.object(news, "_decode_google_news_urls") as decode, patch.object(
-            news.httpx, "get", return_value=response
-        ) as get:
+        with patch.object(
+            news, "_decode_google_news_urls", return_value={google_url: publisher_url}
+        ), patch.object(news.httpx, "get", return_value=response) as get:
             image = news._page_image({"url": google_url})
-        self.assertEqual(image, "https://lh3.googleusercontent.com/story-photo")
-        self.assertEqual(get.call_args.args[0], google_url)
-        decode.assert_not_called()
+        self.assertEqual(image, "https://cdn.example.test/story-photo.jpg")
+        self.assertEqual(get.call_args.args[0], publisher_url)
+
+    def test_google_news_story_reuses_matching_direct_feed_image(self):
+        google_url = "https://news.google.com/rss/articles/article-token?oc=5"
+        publisher_url = "https://publisher.example.test/story"
+        image_url = "https://cdn.example.test/story-photo.jpg"
+        original_items = news._cache["items"]
+        news._cache["items"] = [{
+            "id": "direct-feed-copy",
+            "url": publisher_url,
+            "image_url": image_url,
+        }]
+        try:
+            with patch.object(
+                news, "_decode_google_news_urls", return_value={google_url: publisher_url}
+            ), patch.object(news, "_article_page_image") as fetch_page_image:
+                image = news._page_image({"id": "google-copy", "url": google_url})
+            self.assertEqual(image, image_url)
+            fetch_page_image.assert_not_called()
+        finally:
+            news._cache["items"] = original_items
 
     def test_google_news_story_falls_back_to_publisher_page_for_image(self):
         google_url = "https://news.google.com/rss/articles/article-token?oc=5"
         publisher_url = "https://publisher.example.test/story"
-        google_response = SimpleNamespace(
-            headers={"content-type": "text/html"},
-            url=google_url,
-            text="<html></html>",
-            raise_for_status=lambda: None,
-        )
         publisher_response = SimpleNamespace(
             headers={"content-type": "text/html"},
             url=publisher_url,
@@ -722,7 +843,7 @@ class IntelligenceTests(unittest.TestCase):
         with patch.object(
             news, "_decode_google_news_urls", return_value={google_url: publisher_url}
         ), patch.object(
-            news.httpx, "get", side_effect=[google_response, publisher_response]
+            news.httpx, "get", return_value=publisher_response
         ) as get:
             image = news._page_image({"url": google_url})
         self.assertEqual(image, "https://publisher.example.test/images/real-photo.jpg")
@@ -731,20 +852,15 @@ class IntelligenceTests(unittest.TestCase):
     def test_google_news_site_icon_is_not_used_when_publisher_blocks_page_fetch(self):
         google_url = "https://news.google.com/rss/articles/article-token?oc=5"
         publisher_url = "https://publisher.example.test/story"
-        blocked_response = httpx.Response(
-            403, request=httpx.Request("GET", google_url)
-        )
         with patch.object(
             news, "_decode_google_news_urls", return_value={google_url: publisher_url}
         ), patch.object(
-            news.httpx, "get", side_effect=[
-                blocked_response,
-                httpx.Response(403, request=httpx.Request("GET", publisher_url)),
-            ]
+            news.httpx, "get",
+            return_value=httpx.Response(403, request=httpx.Request("GET", publisher_url)),
         ) as get:
             image = news._page_image({"url": google_url})
         self.assertIsNone(image)
-        self.assertEqual(get.call_count, 2)
+        self.assertEqual(get.call_count, 1)
 
     def test_abs_cbn_image_host_is_allowed_by_image_proxy(self):
         image_url = (
@@ -847,6 +963,64 @@ class IntelligenceTests(unittest.TestCase):
             news._by_id.clear()
             news._by_id.update(original_by_id)
 
+    def test_image_enrichment_publishes_each_image_before_slow_articles_finish(self):
+        articles = [
+            {"id": "fast-image", "url": "https://example.test/fast", "image": None},
+            {"id": "slow-image", "url": "https://example.test/slow", "image": None},
+        ]
+        original_items = news._cache["items"]
+        original_by_id = dict(news._by_id)
+        slow_started = Event()
+        allow_slow_to_finish = Event()
+        errors = []
+        worker = None
+
+        def image_for(article):
+            if article["id"] == "slow-image":
+                slow_started.set()
+                allow_slow_to_finish.wait(timeout=5)
+            return f"https://www.rappler.com/images/{article['id']}.jpg"
+
+        def enrich():
+            try:
+                news._enrich_missing_images(articles)
+            except Exception as error:
+                errors.append(error)
+
+        try:
+            news._cache["items"] = articles
+            news._by_id.clear()
+            news._by_id.update({article["id"]: article for article in articles})
+            with (
+                patch.object(news, "_decode_google_news_urls", return_value={}),
+                patch.object(news, "_page_image", side_effect=image_for),
+                patch.object(news, "sb", None),
+            ):
+                worker = Thread(target=enrich)
+                worker.start()
+                self.assertTrue(slow_started.wait(timeout=2))
+                deadline = monotonic() + 2
+                while not articles[0].get("image") and monotonic() < deadline:
+                    sleep(0.01)
+                self.assertEqual(
+                    articles[0]["image"],
+                    "https://www.rappler.com/images/fast-image.jpg",
+                )
+                self.assertFalse(articles[1].get("image"))
+                allow_slow_to_finish.set()
+                worker.join(timeout=5)
+                self.assertFalse(worker.is_alive())
+                self.assertEqual(errors, [])
+        finally:
+            allow_slow_to_finish.set()
+            if worker is not None:
+                worker.join(timeout=5)
+            for article in articles:
+                news._image_attempts.pop(article["url"], None)
+            news._cache["items"] = original_items
+            news._by_id.clear()
+            news._by_id.update(original_by_id)
+
     def test_google_news_feed_keeps_the_publisher_as_story_source(self):
         response = SimpleNamespace(
             content=(
@@ -934,9 +1108,14 @@ class IntelligenceTests(unittest.TestCase):
             main.news, "get_article", return_value=article
         ), patch.object(
             main.news, "fetch_article_image", return_value=(source.getvalue(), "image/jpeg")
-        ):
+        ) as fetch_article_image:
             response = main.article_image("article-photo", accept="image/webp")
         self.assertEqual(response.media_type, "image/webp")
+        fetch_article_image.assert_called_once_with(
+            "https://pna.gov.ph/photo.webp",
+            supports_avif=False,
+            publisher_url=None,
+        )
         with Image.open(BytesIO(response.body)) as thumbnail:
             self.assertEqual(thumbnail.size, (960, 480))
         self.assertEqual(
@@ -944,6 +1123,23 @@ class IntelligenceTests(unittest.TestCase):
             "public, max-age=3600, stale-while-revalidate=86400",
         )
         self.assertEqual(response.headers["vary"], "Accept")
+
+    def test_article_image_proxy_uses_supplied_image_when_article_cache_is_stale(self):
+        article = {"id": "article-photo", "image": None, "url": "https://pna.gov.ph/story"}
+        image_url = "https://pna.gov.ph/photo.webp"
+        with patch.object(
+            main.news, "get_article", return_value=article
+        ), patch.object(
+            main.news, "fetch_article_image", return_value=(b"image-data", "image/jpeg")
+        ) as fetch_article_image, patch.object(
+            main.news, "optimize_article_image", return_value=(b"image-data", "image/jpeg")
+        ):
+            main.article_image("article-photo", source=image_url, accept="")
+        fetch_article_image.assert_called_once_with(
+            image_url,
+            supports_avif=False,
+            publisher_url="https://pna.gov.ph/story",
+        )
 
     def test_article_image_optimization_keeps_original_for_unsupported_clients(self):
         source = BytesIO()
@@ -1056,6 +1252,72 @@ class IntelligenceTests(unittest.TestCase):
             news._generic_image_urls.clear()
             news._generic_image_urls.update(original_generic_images)
 
+    def test_publish_discards_google_news_logo_thumbnails(self):
+        article_url = "https://news.google.com/rss/articles/google-logo?oc=5"
+        image_url = "https://lh3.googleusercontent.com/google-news-logo"
+        article = {
+            "id": "google-logo-story",
+            "url": article_url,
+            "image": image_url,
+            "image_url": image_url,
+        }
+        original_cache = news._cache.copy()
+        original_by_id = dict(news._by_id)
+        original_attempt = news._image_attempts.get(article_url)
+        news._image_attempts[article_url] = time.time()
+        try:
+            news._publish([article])
+            self.assertIsNone(article["image"])
+            self.assertIsNone(article["image_url"])
+            self.assertNotIn(article_url, news._image_attempts)
+        finally:
+            news._cache.clear()
+            news._cache.update(original_cache)
+            news._by_id.clear()
+            news._by_id.update(original_by_id)
+            if original_attempt is None:
+                news._image_attempts.pop(article_url, None)
+            else:
+                news._image_attempts[article_url] = original_attempt
+
+    def test_google_news_photo_thumbnail_stays_visible_until_publisher_photo_is_found(self):
+        article_url = "https://news.google.com/rss/articles/google-photo-story?oc=5"
+        image_url = "https://lh3.googleusercontent.com/story-photo"
+        publisher_url = "https://publisher.example.test/story"
+        article = {
+            "id": "google-photo-story",
+            "url": article_url,
+            "image": image_url,
+            "image_url": image_url,
+        }
+        original_items = news._cache["items"]
+        original_by_id = dict(news._by_id)
+        try:
+            news._publish([article])
+            self.assertEqual(article["image"], image_url)
+            self.assertTrue(article["image_fallback"])
+            with (
+                patch.object(
+                    news, "_decode_google_news_urls",
+                    return_value={article_url: publisher_url},
+                ),
+                patch.object(
+                    news, "_page_image",
+                    return_value="https://cdn.example.test/publisher-photo.jpg",
+                ),
+                patch.object(news, "sb", None),
+            ):
+                news._enrich_missing_images([article])
+            self.assertEqual(
+                article["image"], "https://cdn.example.test/publisher-photo.jpg"
+            )
+            self.assertFalse(article["image_fallback"])
+        finally:
+            news._image_attempts.pop(article_url, None)
+            news._cache["items"] = original_items
+            news._by_id.clear()
+            news._by_id.update(original_by_id)
+
     def test_story_detail_fetches_missing_image_metadata_on_demand(self):
         article = {
             "id": "article-detail-image", "url": "https://news.example.test/detail",
@@ -1073,6 +1335,34 @@ class IntelligenceTests(unittest.TestCase):
             if result is None:
                 self.fail("Expected the article to be returned")
             self.assertEqual(result["image"], "https://cdn.example.test/detail.jpg")
+        finally:
+            if original_article is None:
+                news._by_id.pop(article["id"], None)
+            else:
+                news._by_id[article["id"]] = original_article
+            if original_attempt is None:
+                news._image_attempts.pop(article["url"], None)
+            else:
+                news._image_attempts[article["url"]] = original_attempt
+
+    def test_explicit_image_retry_bypasses_previous_failed_attempt(self):
+        article = {
+            "id": "article-retry-image", "url": "https://news.example.test/retry",
+            "image": None,
+        }
+        original_article = news._by_id.get(article["id"])
+        original_attempt = news._image_attempts.get(article["url"])
+        news._by_id[article["id"]] = article
+        news._image_attempts[article["url"]] = time.time()
+        try:
+            with patch.object(
+                news, "_page_image", return_value="https://cdn.example.test/retry.jpg"
+            ) as page_image:
+                result = news.get_article(article["id"], retry_image=True)
+            if result is None:
+                raise AssertionError("Expected the retried article to be returned.")
+            self.assertEqual(result["image"], "https://cdn.example.test/retry.jpg")
+            page_image.assert_called_once_with(article)
         finally:
             if original_article is None:
                 news._by_id.pop(article["id"], None)
@@ -1155,6 +1445,23 @@ class IntelligenceTests(unittest.TestCase):
             ranked, mode = intelligence.hybrid_search("climate ocean", docs, limit=1)
         self.assertEqual(mode, "bm25+sentence-transformers")
         self.assertEqual(ranked[0]["id"], "climate")
+
+    def test_encode_articles_keeps_large_search_batches_after_cache_eviction(self):
+        docs = [
+            {"id": f"article-{index}", "title": f"News report {index}"}
+            for index in range(2001)
+        ]
+        with (
+            patch.object(intelligence, "_embedding_cache", OrderedDict()),
+            patch.object(
+                intelligence,
+                "_encode",
+                side_effect=lambda texts: np.zeros((len(texts), intelligence.EMBEDDING_DIMENSIONS)),
+            ),
+        ):
+            matrix, _hashes = intelligence._encode_articles(docs)
+
+        self.assertEqual(matrix.shape, (2001, intelligence.EMBEDDING_DIMENSIONS))
 
     def test_hybrid_search_finds_paraphrases_without_keyword_overlap(self):
         docs = [
@@ -1258,6 +1565,46 @@ class IntelligenceTests(unittest.TestCase):
         self.assertEqual(indexed_article["search_metadata"], "Rappler news source")
         self.assertIn("drinking water made them sick", intelligence._article_text(indexed_article))
         self.assertFalse(semantic_search.call_args.kwargs["use_vector_store"])
+
+    def test_philippines_relevance_search_bounds_semantic_ranking(self):
+        archived = [
+            {
+                "id": f"article-{index}",
+                "title": f"Philippines news report {index}",
+                "section": "national",
+                "url": f"https://example.test/article-{index}",
+            }
+            for index in range(2501)
+        ]
+        with (
+            patch.dict(news._cache, {"items": archived, "stored_loaded": True}),
+            patch.dict(news._by_id, {}, clear=True),
+            patch.dict(news._search_cache, {}, clear=True),
+            patch.object(news, "_load_stored_once"),
+            patch.object(news, "sb", None),
+            patch.object(news, "_schedule_image_enrichment"),
+            patch.object(
+                news,
+                "_pull_feeds",
+                new=AsyncMock(return_value=[([], "Feed returned no entries")]),
+            ),
+            patch.object(news, "fast_search", return_value=([], None)),
+            patch.object(
+                news,
+                "hybrid_search",
+                side_effect=lambda _query, articles, limit, **_kwargs: (
+                    articles[:limit], "bm25",
+                ),
+            ) as semantic_search,
+        ):
+            result = news.search_discovery(
+                "news in the Philippines today",
+                scope="philippines",
+                limit=10,
+            )
+
+        self.assertEqual(len(result["articles"]), 10)
+        self.assertEqual(semantic_search.call_args.kwargs["limit"], 100)
 
     def test_fast_search_corrects_misspelled_terms_without_loading_embeddings(self):
         docs = [
@@ -1913,7 +2260,7 @@ class IntelligenceTests(unittest.TestCase):
 
     def test_rag_system_includes_citable_source_context(self):
         self.assertIn(
-            "For general knowledge and journalism-method questions",
+            "general-knowledge and journalism-method questions directly",
             " ".join(ai.SYSTEM.split()),
         )
         system = ai.retrieval_system([{
@@ -1948,6 +2295,72 @@ class IntelligenceTests(unittest.TestCase):
             reply,
         )
         self.assertNotIn("unrelated", reply)
+
+    def test_chat_includes_all_retrieved_sources_for_validation(self):
+        reply = ai.append_source_references(
+            "A concise answer with no inline citations.",
+            [
+                {
+                    "title": "First report",
+                    "source": "Example",
+                    "url": "https://example.test/first",
+                },
+                {
+                    "title": "Second report",
+                    "source": "Example",
+                    "url": "https://example.test/second",
+                },
+            ],
+            include_all_sources=True,
+        )
+
+        self.assertIn("https://example.test/first", reply)
+        self.assertIn("https://example.test/second", reply)
+
+    def test_chat_includes_validation_search_link_when_no_source_is_retrieved(self):
+        reply = main._append_research_source_references(
+            "No direct evidence was retrieved.",
+            [],
+            include_all_sources=True,
+            validation_query="school funding",
+        )
+
+        self.assertIn(
+            "https://news.google.com/search?q=school+funding",
+            reply,
+        )
+        self.assertIn("Search results only", reply)
+
+    def test_chat_removes_model_validation_links_and_google_lens_urls(self):
+        reply = main._append_research_source_references(
+            "The image remains unverified.\n\n"
+            "### Validation link\n"
+            "- [Search Google Lens](https://lens.google.com/uploadbyurl?url=image)\n"
+            "  *Search results only.*",
+            [],
+            include_all_sources=True,
+            validation_query="image verification",
+        )
+
+        self.assertNotIn("lens.google.com", reply)
+        self.assertEqual(reply.count("### Validation link"), 1)
+        self.assertIn(
+            "https://news.google.com/search?q=image+verification",
+            reply,
+        )
+
+    def test_article_chat_includes_the_selected_article_link(self):
+        reply = main._append_selected_article_reference(
+            "Answer.",
+            {
+                "title": "Original report",
+                "source": "Example Publisher",
+                "url": "https://example.test/original-report",
+            },
+        )
+
+        self.assertIn("### Sources", reply)
+        self.assertIn("https://example.test/original-report", reply)
 
     def test_source_references_are_omitted_when_no_retrieved_source_is_cited(self):
         reply = ai.append_source_references("I cannot verify this claim.", [{
@@ -2038,6 +2451,278 @@ class IntelligenceTests(unittest.TestCase):
 
         self.assertEqual(summary, "First complete sentence. Second complete sentence!")
 
+    def test_research_topic_filter_uses_shared_taxonomy_across_news_beats(self):
+        examples = (
+            ("politics", "International Criminal Court hears testimony on drug war killings"),
+            ("sports", "National basketball league opens finals"),
+            ("agriculture", "Farmers begin rice harvest after irrigation project"),
+            ("health", "Hospital opens a cancer treatment clinic"),
+            ("business", "Central bank cuts interest rates as inflation eases"),
+            ("technology", "Cybersecurity researchers uncover software vulnerability"),
+            ("education", "University students protest tuition increase"),
+            ("environment", "Typhoon brings flooding to coastal communities"),
+            ("entertainment", "Actor launches a new film at music festival"),
+            ("crime and safety", "Police arrest suspect after robbery"),
+        )
+        for topic, title in examples:
+            with self.subTest(topic=topic):
+                self.assertTrue(main._matches_research_filters(
+                    {"title": title, "summary": "", "topics": []},
+                    topic=topic,
+                    section=None,
+                    philippines_only=False,
+                    start=None,
+                    end=None,
+                ))
+
+    def test_politics_trend_query_uses_cached_political_stories(self):
+        now = datetime.now(timezone.utc)
+        titles = (
+            "International Criminal Court hears testimony on drug war killings",
+            "Senate passes new climate legislation after hearing",
+            "President outlines budget for rural hospitals",
+            "Prime minister appoints new cabinet ministers",
+            "Election commission sets presidential debate schedule",
+            "Supreme Court hears challenge to campaign finance law",
+            "Congressional committee begins impeachment inquiry",
+            "Governor signs new public education legislation",
+            "Opposition party announces candidates for parliament election",
+            "Mayors demand new city funding from government",
+        )
+        articles = [
+            {
+                "id": f"politics-{index}",
+                "title": title,
+                "summary": "",
+                "source": "Rappler",
+                "section": "national",
+                "category": "National News",
+                "topics": [],
+                "published": now.isoformat(),
+                "url": f"https://www.rappler.com/politics/{index}",
+            }
+            for index, title in enumerate(titles, start=1)
+        ]
+        prompt = (
+            "can u give top10 list for trending news today in the field of politics only?"
+        )
+
+        with (
+            patch.object(
+                main.news,
+                "cached_articles",
+                return_value=articles,
+            ),
+            patch.object(main, "_discover_trend_articles") as discover_trends,
+            patch.object(main.intelligence, "fast_search") as fast_search,
+        ):
+            context = main._research_context(
+                [{"role": "user", "content": prompt}],
+                "auto",
+            )
+
+        self.assertEqual(main._research_topic(prompt), "politics")
+        self.assertEqual(context["trend_ids"], [article["id"] for article in articles])
+        self.assertFalse(context["no_trend_results"])
+        discover_trends.assert_not_called()
+        fast_search.assert_not_called()
+
+    def test_politics_trends_use_cached_reports_and_reject_political_fiction(self):
+        now = datetime.now(timezone.utc).isoformat()
+        articles = [
+            {
+                "id": "senate-report",
+                "title": "Senate committee opens inquiry into public funds",
+                "summary": "Lawmakers begin a public hearing.",
+                "source": "Rappler",
+                "section": "national",
+                "category": "National News",
+                "topics": [],
+                "published": now,
+                "url": "https://www.rappler.com/politics/senate-report",
+            },
+            {
+                "id": "political-play",
+                "title": "Political thriller Global Majority leaves audiences foxed",
+                "summary": "The theatre production is reviewed.",
+                "source": "The Guardian",
+                "section": "international",
+                "category": "Entertainment",
+                "topics": [],
+                "published": now,
+                "url": "https://www.theguardian.com/stage/2026/12/06/political-thriller",
+            },
+        ]
+        prompt = "give me top5 trending reports in the category of Politics"
+
+        with (
+            patch.object(main.news, "cached_articles", return_value=articles),
+            patch.object(main.news, "list_articles") as list_articles,
+            patch.object(main, "_discover_trend_articles") as discover_trends,
+            patch.object(main.intelligence, "fast_search") as fast_search,
+        ):
+            context = main._research_context(
+                [{"role": "user", "content": prompt}],
+                "auto",
+            )
+
+        self.assertEqual(main._research_query(prompt), "politics")
+        self.assertEqual(context["validation_query"], "")
+        self.assertEqual(context["trend_ids"], ["senate-report"])
+        self.assertIn("fewer than the 5 requested", context["prefix"])
+        list_articles.assert_not_called()
+        discover_trends.assert_not_called()
+        fast_search.assert_not_called()
+
+    def test_sports_trend_with_section_exclusion_uses_cache_without_live_search(self):
+        now = datetime.now(timezone.utc)
+        sports = (
+            "Basketball finals begin after league semifinals",
+            "Football club appoints a new head coach",
+            "Volleyball team advances to national championship",
+            "Tennis champion withdraws from upcoming tournament",
+            "Baseball league announces its opening schedule",
+            "Rugby squad wins regional tournament final",
+            "Swimmer breaks national record at meet",
+            "Boxing champion prepares for title defense",
+            "Cycling team confirms roster for stage race",
+            "Golf tournament resumes after weather delay",
+        )
+        articles = [
+            {
+                "id": f"sports-{index}",
+                "title": title,
+                "summary": "",
+                "source": "Rappler",
+                "section": "national",
+                "category": "Sports",
+                "topics": ["Sports"],
+                "published": now.isoformat(),
+                "url": f"https://www.rappler.com/sports/{index}",
+            }
+            for index, title in enumerate(sports, start=1)
+        ]
+        articles.append({
+            **articles[0],
+            "id": "sports-international",
+            "section": "international",
+            "url": "https://www.rappler.com/sports/international",
+        })
+        prompt = (
+            "can u give top10 list for trending news today in the field of sports "
+            "in national reports only dont include international?"
+        )
+
+        with (
+            patch.object(main.news, "cached_articles", return_value=articles),
+            patch.object(main, "_discover_trend_articles") as discover_trends,
+            patch.object(main.intelligence, "fast_search") as fast_search,
+        ):
+            context = main._research_context(
+                [{"role": "user", "content": prompt}],
+                "auto",
+            )
+
+        self.assertEqual(main._research_query(prompt), "sports")
+        self.assertEqual(context["trend_ids"], [
+            f"sports-{index}" for index in range(1, 11)
+        ])
+        self.assertFalse(context["no_trend_results"])
+        discover_trends.assert_not_called()
+        fast_search.assert_not_called()
+
+    def test_national_category_trend_request_uses_cached_national_reports(self):
+        now = datetime.now(timezone.utc)
+        titles = (
+            "Court upholds challenge to election spending rules",
+            "Coast Guard rescues fishing crew near Samar",
+            "Senate committee opens inquiry into hospital funds",
+            "Farmers report improved rice harvest in Isabela",
+            "Water treatment plant begins serving residents in Rizal",
+        )
+        articles = [
+            {
+                "id": f"national-{index}",
+                "title": title,
+                "summary": "",
+                "source": "Rappler",
+                "section": "national",
+                "category": "National News",
+                "topics": [],
+                "published": now.isoformat(),
+                "url": f"https://www.rappler.com/national/report-{index}",
+            }
+            for index, title in enumerate(titles, start=1)
+        ]
+        prompt = "give top5 news trending today in national category"
+
+        with (
+            patch.object(main.news, "cached_articles", return_value=articles),
+            patch.object(main, "_discover_trend_articles") as discover_trends,
+            patch.object(main.intelligence, "fast_search") as fast_search,
+        ):
+            context = main._research_context(
+                [{"role": "user", "content": prompt}],
+                "auto",
+            )
+
+        self.assertEqual(main._research_query(prompt), "")
+        self.assertEqual(context["trend_ids"], [
+            f"national-{index}" for index in range(1, 6)
+        ])
+        self.assertFalse(context["no_trend_results"])
+        discover_trends.assert_not_called()
+        fast_search.assert_not_called()
+
+    def test_trend_discovery_ignores_section_exclusion_words(self):
+        prompt = (
+            "Give me top10 trending sports news in national reports only; "
+            "dont include international."
+        )
+        with (
+            patch.object(
+                main.news,
+                "search_discovery",
+                return_value={"articles": [], "source_errors": []},
+            ) as search,
+            patch.object(main, "_trusted_search_articles", return_value=[]),
+        ):
+            main._discover_trend_articles(prompt, [])
+
+        self.assertEqual(search.call_args.args[0], "sports news")
+        self.assertEqual(search.call_args.kwargs["scope"], "philippines")
+
+    def test_trend_digest_keeps_all_items_in_one_ordered_list(self):
+        articles = [
+            {
+                "id": "trend-1",
+                "title": "First independent report",
+                "source": "Rappler",
+                "section": "national",
+                "published": "2026-12-03T08:00:00Z",
+            },
+            {
+                "id": "trend-2",
+                "title": "Second independent report",
+                "source": "Inquirer",
+                "section": "national",
+                "published": "2026-12-03T07:00:00Z",
+            },
+        ]
+
+        digest = main._format_trend_digest(
+            [[articles[0]], [articles[1]]],
+            articles,
+            requested_count=2,
+        )
+
+        self.assertRegex(
+            digest,
+            r"(?m)^1\. \*\*First independent report\*\* \[S1\]\n"
+            r"   Category: national · Published: 2026-12-03 · Publisher: Rappler\n"
+            r"2\. \*\*Second independent report\*\* \[S2\]",
+        )
+
     def test_trend_request_groups_and_ranks_only_matching_stored_records(self):
         now = datetime.now(timezone.utc)
         articles = [
@@ -2077,8 +2762,11 @@ class IntelligenceTests(unittest.TestCase):
         ]
 
         with (
+            patch.object(main.news, "cached_articles", return_value=articles),
             patch.object(main.news, "ensure_stored_cache_loaded") as ensure_cache,
-            patch.object(main, "_retrieve", return_value=articles),
+            patch.object(
+                main, "_discover_trend_articles", return_value=(articles, False)
+            ) as discover_trends,
             patch.object(main.intelligence, "fast_search") as fast_search,
         ):
             context = main._research_context(
@@ -2090,7 +2778,8 @@ class IntelligenceTests(unittest.TestCase):
                 "auto",
             )
 
-        self.assertEqual(ensure_cache.call_count, 2)
+        ensure_cache.assert_not_called()
+        discover_trends.assert_not_called()
         fast_search.assert_not_called()
         self.assertFalse(context["analysis"])
         self.assertTrue(analysis_context["analysis"])
@@ -2103,24 +2792,238 @@ class IntelligenceTests(unittest.TestCase):
         self.assertIn("Related coverage", context["prefix"])
         self.assertIn("[S3]", context["prefix"])
 
-    def test_chat_reports_insufficient_trend_records_without_calling_the_ai(self):
+    def test_trend_request_uses_cached_news_without_live_search(self):
+        now = datetime.now(timezone.utc)
+        titles = (
+            "Coastal flooding closes bridge in Naga",
+            "Central bank cuts lending rates",
+            "Researchers discover a new bird species",
+            "Court overturns mining permit",
+            "Volcano alert raised near Taal",
+        )
+        latest_articles = [
+            {
+                "id": f"today-{index}",
+                "title": title,
+                "summary": f"Details about {title.lower()}.",
+                "source": "Rappler",
+                "section": "national",
+                "category": "News",
+                "published": now.isoformat(),
+                "url": f"https://www.rappler.com/news/today-{index}",
+            }
+            for index, title in enumerate(titles, start=1)
+        ]
         with (
-            patch.object(main.news, "ensure_stored_cache_loaded"),
+            patch.object(
+                main.news,
+                "cached_articles",
+                return_value=latest_articles,
+            ) as cached_articles,
+            patch.object(main.news, "ensure_stored_cache_loaded") as ensure_cache,
+            patch.object(main, "_discover_trend_articles") as discover_trends,
+        ):
+            context = main._research_context(
+                [{"role": "user", "content": "Give me top5 trending news today"}],
+                "auto",
+            )
+
+        cached_articles.assert_called_once_with()
+        ensure_cache.assert_not_called()
+        discover_trends.assert_not_called()
+        self.assertEqual(context["trend_ids"], [f"today-{index}" for index in range(1, 6)])
+
+    def test_trend_discovery_searches_live_news_for_recent_reports(self):
+        live_article = {
+            "id": "live-sports",
+            "title": "National basketball championship opens today",
+            "summary": "The championship begins with two teams competing.",
+            "source": "Trusted Publisher",
+            "section": "national",
+            "category": "Sports",
+            "published": datetime.now(timezone.utc).isoformat(),
+            "url": "https://publisher.example/sports/championship",
+        }
+        response = {
+            "articles": [live_article],
+            "source_errors": [],
+            "next_offset": None,
+        }
+        with (
+            patch.object(
+                main.news, "search_discovery", return_value=response
+            ) as search,
+            patch.object(
+                main,
+                "_trusted_search_articles",
+                side_effect=lambda articles, **_kwargs: articles,
+            ),
+        ):
+            articles, search_failed = main._discover_trend_articles(
+                "What are trending sports topics today?", []
+            )
+
+        self.assertFalse(search_failed)
+        self.assertEqual(articles, [live_article])
+        self.assertEqual(search.call_count, 2)
+        self.assertEqual(search.call_args.kwargs["scope"], "philippines")
+        self.assertEqual(search.call_args.kwargs["period"], "latest")
+        self.assertEqual(search.call_args.kwargs["sort"], "newest")
+        self.assertEqual(search.call_args.kwargs["limit"], 20)
+        self.assertEqual(search.call_args.kwargs["timeout_seconds"], 2.0)
+        self.assertIn("sports", search.call_args.args[0])
+
+    def test_trend_request_falls_back_to_live_discovery_when_cache_has_no_matches(self):
+        live_article = {
+            "id": "live-politics",
+            "title": "Senate opens inquiry into public infrastructure spending",
+            "summary": "Lawmakers begin a public hearing.",
+            "source": "Trusted Publisher",
+            "section": "national",
+            "category": "Politics",
+            "topics": ["Politics"],
+            "published": datetime.now(timezone.utc).isoformat(),
+            "url": "https://publisher.example/politics/senate-inquiry",
+        }
+        prompt = (
+            "Give me the top 5 trending reports in the Politics category n the "
+            "Philippines"
+        )
+        self.assertEqual(main._research_query(prompt), "politics philippines")
+
+        with (
+            patch.object(main.news, "cached_articles", return_value=[]),
+            patch.object(
+                main.news,
+                "search_discovery",
+                return_value={
+                    "articles": [live_article],
+                    "source_errors": [],
+                    "next_offset": None,
+                },
+            ) as search,
+            patch.object(
+                main,
+                "_trusted_search_articles",
+                side_effect=lambda articles, **_kwargs: articles,
+            ),
+            patch.object(main.intelligence, "fast_search") as fast_search,
+        ):
+            context = main._research_context(
+                [{"role": "user", "content": prompt}],
+                "auto",
+            )
+
+        search.assert_called_once()
+        self.assertEqual(search.call_args.args[0], "politics philippines news")
+        fast_search.assert_not_called()
+        self.assertFalse(context["no_trend_results"])
+        self.assertEqual(context["trend_ids"], ["live-politics"])
+        self.assertEqual(context["validation_query"], "")
+
+    def test_chat_source_search_uses_bounded_fast_fallback(self):
+        with (
+            patch.object(
+                main.news,
+                "search_discovery",
+                return_value={"articles": [], "source_errors": []},
+            ) as search,
+            patch.object(main, "_trusted_search_articles") as trust_sources,
+        ):
+            sources, search_failed = main._discover_chat_sources(
+                "Pax Silica", [], 4, fast_fallback=True
+            )
+
+        self.assertEqual(sources, [])
+        self.assertFalse(search_failed)
+        self.assertEqual(search.call_count, 2)
+        self.assertTrue(all(
+            request.kwargs["timeout_seconds"] == 2.0
+            for request in search.call_args_list
+        ))
+        self.assertTrue(all(
+            request.kwargs["load_archive"] is False
+            for request in search.call_args_list
+        ))
+        self.assertTrue(all(
+            request.kwargs["use_semantic_search"] is False
+            for request in search.call_args_list
+        ))
+        self.assertTrue(all(
+            request.kwargs["resolve_timeout"] == 2.0
+            for request in trust_sources.call_args_list
+        ))
+
+    def test_fast_chat_search_uses_one_philippines_scope(self):
+        with patch.object(
+            main.news,
+            "search_discovery",
+            return_value={"articles": [], "source_errors": []},
+        ) as search:
+            main._discover_chat_sources(
+                "news issues in the Philippines today",
+                [],
+                5,
+                fast_fallback=True,
+            )
+
+        search.assert_called_once()
+        self.assertEqual(search.call_args.kwargs["scope"], "philippines")
+
+    def test_empty_trend_list_skips_ai_but_article_generation_still_uses_ai(self):
+        with (
+            patch.object(main.news, "cached_articles", return_value=[]),
             patch.object(main, "_retrieve", return_value=[]),
+            patch.object(
+                main,
+                "_discover_trend_articles",
+                return_value=([], False),
+            ) as discover_trends,
             patch.object(main.ai, "_need_client") as need_client,
+            patch.object(
+                main.ai, "chat", return_value="No matching reports were retrieved. "
+                "Choose a location or beat, then compare independent coverage."
+            ) as coach,
             patch.object(main, "_save_turn", return_value=None),
         ):
-            result = main.chat(main.ChatIn(messages=[
+            result = _chat_payload(main.chat(main.ChatIn(messages=[
                 main.Msg(role="user", content="What are the trending sports stories today?")
-            ]), uid=None, stream=False)
-            article_result = main.chat(main.ChatIn(messages=[
+            ]), uid=None, stream=False))
+            article_result = _chat_payload(main.chat(main.ChatIn(messages=[
                 main.Msg(role="user", content="Create an article about trending sports today.")
-            ]), uid=None, stream=False)
+            ]), uid=None, stream=False))
 
-        self.assertIn("do not contain enough matching", result["reply"])
-        self.assertIn("do not contain enough matching", article_result["reply"])
+        self.assertIn("available trusted news", result["reply"])
+        self.assertIn("broadening the date range or section", result["reply"])
+        self.assertIn("Choose a location or beat", article_result["reply"])
         self.assertNotIn("MIRA AI DRAFT", article_result["reply"])
-        need_client.assert_not_called()
+        self.assertEqual(coach.call_count, 1)
+        self.assertIn("Do not invent headlines", coach.call_args.args[1])
+        self.assertIn("offer a reporting outline", coach.call_args.args[1])
+        self.assertEqual(discover_trends.call_count, 2)
+        need_client.assert_called_once()
+
+        with (
+            patch.object(main.news, "cached_articles", return_value=[]),
+            patch.object(
+                main,
+                "_discover_trend_articles",
+                return_value=([], False),
+            ) as stream_discover,
+            patch.object(main.ai, "_need_client") as stream_need_client,
+            patch.object(main.ai, "chat_stream") as coach_stream,
+            patch.object(main, "_save_turn", return_value=None),
+        ):
+            response = main.chat(main.ChatIn(messages=[
+                main.Msg(role="user", content="What are the trending sports stories today?")
+            ]), uid=None, stream=True)
+            events = asyncio.run(self._collect_stream_events(response))
+
+        done = json.loads(events[-1].removeprefix("data: ").strip())
+        self.assertIn("available trusted news", done["reply"])
+        stream_discover.assert_called_once()
+        stream_need_client.assert_not_called()
+        coach_stream.assert_not_called()
 
     def test_list_only_trend_response_uses_grouped_records_without_extra_ai_text(self):
         async def collect(response):
@@ -2162,14 +3065,14 @@ class IntelligenceTests(unittest.TestCase):
         ])
 
         with (
-            patch.object(main.news, "ensure_stored_cache_loaded"),
-            patch.object(main, "_retrieve", return_value=articles),
+            patch.object(main.news, "cached_articles", return_value=articles),
+            patch.object(main, "_discover_trend_articles") as discover_trends,
             patch.object(main.ai, "_need_client") as need_client,
             patch.object(main.ai, "chat") as chat,
             patch.object(main, "_save_turn", return_value=None),
         ):
-            result = main.chat(body, uid=None, stream=False)
-            stream_response = main.chat(body, uid=None, stream=True)
+            result = _chat_payload(main.chat(body, uid=None, stream=False))
+            stream_response = _streaming_response(main.chat(body, uid=None, stream=True))
             events = asyncio.run(collect(stream_response))
             done = next(
                 json.loads(event.removeprefix("data: ").strip())
@@ -2177,7 +3080,7 @@ class IntelligenceTests(unittest.TestCase):
                 if '"type": "done"' in event
             )
 
-        self.assertEqual(len(re.findall(r"(?m)^\d+\.", result["reply"])), 1)
+        self.assertEqual(len(re.findall(r"(?m)^\d+\. \*\*", result["reply"])), 1)
         self.assertIn("Related coverage", result["reply"])
         self.assertNotIn("live wire", result["reply"].casefold())
         self.assertNotIn("Based on the available records", result["reply"])
@@ -2185,6 +3088,7 @@ class IntelligenceTests(unittest.TestCase):
         self.assertNotIn("live wire", done["reply"].casefold())
         need_client.assert_not_called()
         chat.assert_not_called()
+        discover_trends.assert_not_called()
 
     def test_research_context_marker_preserves_numbered_trend_followups(self):
         saved = main._with_research_context(
@@ -2317,36 +3221,70 @@ class IntelligenceTests(unittest.TestCase):
         self.assertIn("confidential", query)
         self.assertIn("fund", query)
 
-    def test_chat_does_not_search_news_for_a_greeting(self):
+    def test_chat_uses_cached_sources_for_a_greeting_without_network_search(self):
         with (
-            patch.object(main.news, "ensure_stored_cache_loaded"),
-            patch.object(main, "_retrieve") as retrieve,
+            patch.object(main.news, "cached_articles", return_value=[]),
             patch.object(main.news, "search_discovery") as search,
+            patch.object(main.ask_story_research, "external_sources") as external,
         ):
             result = main._research_context(
                 [{"role": "user", "content": "Thanks!"}], "auto"
             )
 
         self.assertEqual(result["sources"], [])
-        retrieve.assert_not_called()
         search.assert_not_called()
+        external.assert_not_called()
+        self.assertEqual(
+            result["validation_query"],
+            "journalism reporting and source verification",
+        )
 
-    def test_chat_does_not_wait_for_archive_or_live_search_for_general_questions(self):
+    def test_chat_uses_cached_sources_for_general_questions_without_network_search(self):
         with (
-            patch.object(main.news, "ensure_stored_cache_loaded") as ensure_cache,
-            patch.object(main, "_retrieve") as retrieve,
+            patch.object(main.news, "cached_articles", return_value=[]),
             patch.object(main.news, "search_discovery") as search,
+            patch.object(main.ask_story_research, "external_sources") as external,
         ):
             result = main._research_context(
                 [{"role": "user", "content": "Why is the sky blue?"}], "auto"
             )
 
         self.assertEqual(result["sources"], [])
-        ensure_cache.assert_not_called()
-        retrieve.assert_not_called()
+        search.assert_not_called()
+        external.assert_not_called()
+
+    def test_chat_uses_cached_sources_for_verification_without_network_search(self):
+        with (
+            patch.object(main.news, "cached_articles", return_value=[]),
+            patch.object(main.news, "search_discovery") as search,
+            patch.object(main.ask_story_research, "external_sources") as external,
+        ):
+            result = main._research_context(
+                [{"role": "user", "content": "How do I verify a viral claim?"}],
+                "auto",
+            )
+
+        self.assertEqual(result["sources"], [])
+        search.assert_not_called()
+        external.assert_not_called()
+
+    def test_chat_does_not_search_live_for_a_specific_verification_claim(self):
+        with (
+            patch.object(main.news, "cached_articles", return_value=[]),
+            patch.object(main.news, "search_discovery") as search,
+        ):
+            result = main._research_context(
+                [{
+                    "role": "user",
+                    "content": "How do I verify the claim that the mayor resigned today?",
+                }],
+                "auto",
+            )
+
+        self.assertEqual(result["sources"], [])
         search.assert_not_called()
 
-    def test_chat_research_searches_live_and_filters_untrusted_or_irrelevant_results(self):
+    def test_chat_ranks_cached_sources_and_filters_untrusted_or_irrelevant_results(self):
         live_articles = [
             {
                 "id": "relevant",
@@ -2377,21 +3315,20 @@ class IntelligenceTests(unittest.TestCase):
         ]
 
         with (
-            patch.object(main.news, "ensure_stored_cache_loaded"),
-            patch.object(main, "_retrieve", return_value=[]),
+            patch.object(main.news, "cached_articles", return_value=live_articles),
             patch.object(
-                main.news,
-                "search_discovery",
-                return_value={"articles": live_articles, "source_errors": []},
-            ) as search,
-            patch.object(main.news, "_decode_google_news_urls", return_value={}),
+                main.intelligence,
+                "fast_search",
+                return_value=(live_articles, None),
+            ),
+            patch.object(main.news, "search_discovery") as search,
         ):
             result = main._research_context(messages, "auto")
 
         self.assertEqual([source["id"] for source in result["sources"]], ["relevant"])
-        self.assertIn("confidential", search.call_args.args[0])
         self.assertTrue(result["sources"])
         self.assertFalse(result["live_search_failed"])
+        search.assert_not_called()
 
     def test_trusted_live_search_resolves_google_news_links_before_allowlisting(self):
         article = {
@@ -2728,7 +3665,7 @@ class IntelligenceTests(unittest.TestCase):
             response = main.chat(body, uid=None, stream=True)
 
             async def consume():
-                iterator = response.body_iterator.__aiter__()
+                iterator = _streaming_response(response).body_iterator.__aiter__()
                 first = await iterator.__anext__()
                 first = first.decode("utf-8") if isinstance(first, bytes) else first
                 self.assertIn('"type": "status"', first)
@@ -2811,7 +3748,8 @@ class IntelligenceTests(unittest.TestCase):
         cached = main._cached_source_list_context(
             "Give me 4 links related to orbital basalt cache speed check"
         )
-        self.assertIsNotNone(cached)
+        if cached is None:
+            raise AssertionError("Expected the four-source request to be cached.")
         self.assertEqual(cached["source_ids"], [f"cached-{index}" for index in range(4)])
         self.assertIsNone(main._cached_source_list_context(
             "Give me 5 links related to orbital basalt cache speed check"
@@ -2888,7 +3826,7 @@ class IntelligenceTests(unittest.TestCase):
                     uid=None,
                 ))
 
-        payload = response
+        payload = _chat_payload(response)
         self.assertEqual(payload["reply"].splitlines()[0], "Review with limits.")
         self.assertFalse(payload["uploads_retained"])
         self.assertNotIn("photo.png", json.dumps(payload))
@@ -2923,6 +3861,10 @@ class IntelligenceTests(unittest.TestCase):
             "Answer general-knowledge and journalism-method questions directly",
             system,
         )
+        self.assertIn("act as an interactive Journalism Coach", system)
+        self.assertIn("not only predefined questions or examples", system)
+        self.assertIn("code-switching, short fragments", system)
+        self.assertIn("story pitches from factual claims", system)
 
     def test_explicit_article_request_uses_article_generation_task_and_prompt(self):
         body = main.ChatIn(
@@ -2941,15 +3883,39 @@ class IntelligenceTests(unittest.TestCase):
             ),
             patch.object(ai, "_need_client"),
             patch.object(ai, "chat", return_value="# Draft headline") as chat,
-            patch.object(ai, "append_source_references", side_effect=lambda reply, *_: reply),
+            patch.object(
+                ai,
+                "append_source_references",
+                side_effect=lambda reply, *_args, **_kwargs: reply,
+            ),
         ):
-            result = main.chat(body, uid=None)
+            result = _chat_payload(main.chat(body, uid=None))
 
-        self.assertEqual(result["reply"], "# Draft headline")
+        self.assertIn("# Draft headline", result["reply"])
+        self.assertIn("### Validation link", result["reply"])
         self.assertEqual(chat.call_args.args[2], "article_generation")
         self.assertIn("MIRA AI DRAFT", chat.call_args.args[1])
         self.assertEqual(
             main._requested_chat_mode("auto", "How do I write a news article?"),
+            "auto",
+        )
+        self.assertEqual(
+            main._requested_chat_mode("auto", "Correct this article."),
+            "article_generation",
+        )
+        self.assertEqual(
+            main._requested_chat_mode("auto", "Write the complete article."),
+            "article_generation",
+        )
+        self.assertEqual(
+            main._requested_chat_mode("auto", "What is missing from this article?"),
+            "auto",
+        )
+        self.assertEqual(
+            main._requested_chat_mode(
+                "auto",
+                "Create the right structure of that article.",
+            ),
             "auto",
         )
 
@@ -3038,15 +4004,15 @@ class IntelligenceTests(unittest.TestCase):
         self.assertEqual(reply, "Hello from fallback.")
         self.assertEqual(models.models, [
             ai.GEMINI_MODEL,
-            "gemini-3.5-flash-lite",
+            next(model for model in ai._GEMINI_FALLBACK_MODELS if model != ai.GEMINI_MODEL),
         ])
 
     def test_chat_does_not_retry_nontransient_gemini_errors(self):
-        invalid_model = ai.errors.APIError.__new__(ai.errors.APIError)
-        Exception.__init__(invalid_model, "model not found")
-        invalid_model.code = 404
-        invalid_model.status = "NOT_FOUND"
-        invalid_model.details = {"message": "model not found"}
+        permission_denied = ai.errors.APIError.__new__(ai.errors.APIError)
+        Exception.__init__(permission_denied, "permission denied")
+        permission_denied.code = 403
+        permission_denied.status = "PERMISSION_DENIED"
+        permission_denied.details = {"message": "permission denied"}
 
         class FakeModels:
             def __init__(self):
@@ -3054,10 +4020,13 @@ class IntelligenceTests(unittest.TestCase):
 
             def generate_content(self, **kwargs):
                 self.calls += 1
-                raise invalid_model
+                raise permission_denied
 
         models = FakeModels()
-        with patch.object(ai, "_client", SimpleNamespace(models=models)):
+        with (
+            patch.object(ai, "_client", SimpleNamespace(models=models)),
+            patch.object(ai.providers, "models_for", return_value=[]),
+        ):
             with self.assertRaises(ai.errors.APIError):
                 ai.chat([{"role": "user", "content": "Hello"}])
         self.assertEqual(models.calls, 1)
@@ -3088,7 +4057,7 @@ class IntelligenceTests(unittest.TestCase):
                 ai.chat([{"role": "user", "content": "Hello"}])
         self.assertEqual(models.models, [
             ai.GEMINI_MODEL,
-            "gemini-3.5-flash-lite",
+            next(model for model in ai._GEMINI_FALLBACK_MODELS if model != ai.GEMINI_MODEL),
         ])
 
     def test_story_analysis_falls_back_to_chat_key_when_dedicated_key_is_absent(self):

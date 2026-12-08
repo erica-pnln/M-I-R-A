@@ -7,8 +7,10 @@ import ArticleCard from "@/components/ArticleCard";
 import ArticleImage from "@/components/ArticleImage";
 import MediaPreview from "@/components/MediaPreview";
 import { getDirectEpisodeUrl, getDirectLivePageUrl, getDirectLiveUrl } from "@/lib/media";
+import { useLanguage } from "@/components/LanguageProvider";
 
 export default function Home() {
+  const { t } = useLanguage();
   const [query, setQuery] = useState("");
   const [dashboard, setDashboard] = useState({ latest: [], trending: [], section_counts: {} });
   const [podcasts, setPodcasts] = useState([]);
@@ -96,7 +98,7 @@ export default function Home() {
     if (value) window.location.assign(`/news?q=${encodeURIComponent(value)}`);
   }
 
-  async function toggleSaved(article) {
+  async function toggleSaved(article, folderId = null) {
     const isSaved = savedIds.has(article.id);
     try {
       if (isSaved) {
@@ -107,11 +109,13 @@ export default function Home() {
           return next;
         });
       } else {
-        await api("/api/favorites", { method: "POST", body: article });
+        await api("/api/favorites", { method: "POST", body: { ...article, folder_id: folderId } });
         setSavedIds((current) => new Set(current).add(article.id));
       }
     } catch (error) {
       console.warn("Could not update saved state:", error);
+      if (error.status === 401) window.location.href = "/login";
+      throw error;
     }
   }
 
@@ -137,7 +141,7 @@ export default function Home() {
         className="home-hero home-hero-showcase glass"
         role="region"
         aria-roledescription="carousel"
-        aria-label="Trending stories"
+        aria-label={t("Trending stories")}
         onMouseEnter={() => setIsTrendingPaused(true)}
         onMouseLeave={() => setIsTrendingPaused(false)}
         onFocusCapture={() => setIsTrendingPaused(true)}
@@ -156,29 +160,29 @@ export default function Home() {
           )}
         </div>
         <div className="home-hero-copy">
-          <p className="label">{activeTrending ? "Trending now" : "Media Intelligence & Research Assistant"}</p>
+          <p className="label">{t(activeTrending ? "Trending now" : "Media Intelligence & Research Assistant")}</p>
           <h1 className="font-display text-4xl font-bold leading-tight sm:text-5xl">
-            {activeTrending?.title || "Go Beyond the Headline."}
+            {activeTrending?.title || t("Go Beyond the Headline.")}
           </h1>
         </div>
         <div className="home-hero-actions">
-          <form onSubmit={search} className="home-search" role="search">
+          <form id="mira-page-search" data-mira-page-search onSubmit={search} className="home-search" role="search">
             <span aria-hidden="true">⌕</span>
             <input
               value={query}
               onChange={(event) => setQuery(event.target.value)}
-              placeholder="Search news, topics, events, or issues"
-              aria-label="Search news"
+              placeholder={t("Search news, topics, events, or issues")}
+              aria-label={t("Search news")}
               className="min-w-0 flex-1 bg-transparent outline-none"
             />
-            <button type="submit" aria-label="Search">→</button>
+            <button type="submit" aria-label={t("Search")}>→</button>
           </form>
           {trendingSlides.length > 1 && (
             <div className="home-hero-controls">
               <button
                 type="button"
                 onClick={() => setActiveTrendingIndex((index) => (index - 1 + trendingSlides.length) % trendingSlides.length)}
-                aria-label="Previous trending story"
+                aria-label={t("Previous trending story")}
               >
                 ←
               </button>
@@ -186,7 +190,7 @@ export default function Home() {
               <button
                 type="button"
                 onClick={() => setActiveTrendingIndex((index) => (index + 1) % trendingSlides.length)}
-                aria-label="Next trending story"
+                aria-label={t("Next trending story")}
               >
                 →
               </button>
@@ -198,10 +202,10 @@ export default function Home() {
       <div className="home-grid-main">
         <section className="home-panel glass">
           <div className="home-section-heading">
-            <h2><span aria-hidden="true">▤</span> Top News</h2>
-            <Link href="/news">See all →</Link>
+            <h2><span aria-hidden="true">▤</span> {t("Top News")}</h2>
+            <Link href="/news">{t("See all")} →</Link>
           </div>
-          {loading ? <p className="home-empty">Loading top stories…</p> : topNews.length ? (
+          {loading ? <p className="home-empty">{t("Loading top stories…")}</p> : topNews.length ? (
             <div className="home-top-news">
               {topNews.map((article, index) => (
                 <ArticleCard
@@ -214,13 +218,13 @@ export default function Home() {
                 />
               ))}
             </div>
-          ) : <p className="home-empty">No verified news stories are available right now.</p>}
+          ) : <p className="home-empty">{t("No verified news stories are available right now.")}</p>}
         </section>
 
         <section className="home-panel home-panel-media glass">
           <div className="home-section-heading">
-            <h2><span aria-hidden="true">◉</span> Live Updates</h2>
-            <Link href="/live">See all →</Link>
+            <h2><span aria-hidden="true">◉</span> {t("Live Updates")}</h2>
+            <Link href="/live">{t("See all")} →</Link>
           </div>
           <div className="home-live-preview">
             {liveChannels.length ? (
@@ -256,20 +260,20 @@ export default function Home() {
             ) : (
               <MediaPreview
                 kind="live"
-                publisher="Official broadcaster feeds"
-                title="Trusted live coverage directory"
+                publisher={t("Official broadcaster feeds")}
+                title={t("Trusted live coverage directory")}
                 className="home-live-placeholder"
               />
             )}
-            <p>{liveChannels.length ? "Open trusted Philippine and international channels for live coverage." : "Loading trusted Philippine and international live channels…"}</p>
-            <Link href="/live" className="btn-ghost !px-4 !py-2 text-xs">Watch Live</Link>
+            <p>{liveChannels.length ? t("Open trusted Philippine and international channels for live coverage.") : t("Loading trusted Philippine and international live channels…")}</p>
+            <Link href="/live" className="btn-ghost !px-4 !py-2 text-xs">{t("Watch Live")}</Link>
           </div>
         </section>
 
         <section className="home-panel home-panel-media glass">
           <div className="home-section-heading">
-            <h2><span aria-hidden="true">♫</span> Podcast</h2>
-            <Link href="/podcast">See all →</Link>
+            <h2><span aria-hidden="true">♫</span> {t("Podcast")}</h2>
+            <Link href="/podcast">{t("See all")} →</Link>
           </div>
           {podcasts.length ? (
             <div className="home-podcast-list">
@@ -280,7 +284,7 @@ export default function Home() {
                     <span className="min-w-0">
                       <strong className="line-clamp-2">{episode.title}</strong>
                       <small>{episode.publisher}</small>
-                      <small className="home-podcast-action">Listen to Episode ↗</small>
+                      <small className="home-podcast-action">{t("Listen to Episode")} ↗</small>
                     </span>
                   </a>
                 ) : (
@@ -289,55 +293,55 @@ export default function Home() {
                     <span className="min-w-0">
                       <strong className="line-clamp-2">{episode.title}</strong>
                       <small>{episode.publisher}</small>
-                      <small>Episode link unavailable</small>
+                      <small>{t("Episode link unavailable")}</small>
                     </span>
                   </div>
                 )
               ))}
             </div>
-          ) : <p className="home-empty">No podcast episodes loaded.</p>}
+          ) : <p className="home-empty">{t("No podcast episodes loaded.")}</p>}
         </section>
 
         <section className="home-panel glass">
           <div className="home-section-heading">
-            <h2><span aria-hidden="true">◆</span> Trending Now</h2>
+            <h2><span aria-hidden="true">◆</span> {t("Trending Now")}</h2>
           </div>
           {trending.length ? (
             <ol className="home-trending">
               {trending.map((article, index) => (
                 <li key={article.id}>
                   <span>{index + 1}</span>
-                  <Link href={`/story/${article.id}`} className="home-trending-story" aria-label={article.title}>
+                  <Link href={`/story?id=${encodeURIComponent(article.id)}`} className="home-trending-story" aria-label={article.title}>
                     <ArticleImage article={article} className="home-trending-image" />
                     <span>{article.title}</span>
                   </Link>
                 </li>
               ))}
             </ol>
-          ) : <p className="home-empty">Trending reports will appear when sources publish updates.</p>}
+          ) : <p className="home-empty">{t("Trending reports will appear when sources publish updates.")}</p>}
         </section>
       </div>
 
       <div className="home-grid-secondary">
         <section className="home-panel glass">
-          <div className="home-section-heading"><h2><span aria-hidden="true">⚡</span> Quick Tools</h2></div>
+          <div className="home-section-heading"><h2><span aria-hidden="true">⚡</span> {t("Quick Tools")}</h2></div>
           <div className="home-tools">
-            <Link href="/chat"><span>✦</span>Research Desk</Link>
-            <Link href="/news"><span>▥</span>Analyse the Story</Link>
-            <Link href="/news"><span>✓</span>Fact Check</Link>
-            <Link href="/history"><span>◷</span>My Activity</Link>
+            <Link href="/chat"><span>✦</span>{t("Research Desk")}</Link>
+            <Link href="/news"><span>▥</span>{t("Analyse the Story")}</Link>
+            <Link href="/news"><span>✓</span>{t("Fact Check")}</Link>
+            <Link href="/history"><span>◷</span>{t("My Activity")}</Link>
           </div>
         </section>
 
         <section className="home-panel glass">
           <div className="home-section-heading">
-            <h2><span aria-hidden="true">⌖</span> Regional Updates</h2>
-            <Link href="/news?feed=regional">See all →</Link>
+            <h2><span aria-hidden="true">⌖</span> {t("Regional Updates")}</h2>
+            <Link href="/news?feed=regional">{t("See all")} →</Link>
           </div>
           {regional.length ? (
             <div className="home-regional">
               {regional.map((article) => (
-                <Link key={article.id} href={`/story/${article.id}`} className="home-regional-item">
+                <Link key={article.id} href={`/story?id=${encodeURIComponent(article.id)}`} className="home-regional-item">
                   {article.image || article.image_url ? (
                     <img src={article.image || article.image_url} alt="" loading="lazy" />
                   ) : <span className="home-podcast-fallback">MIRA</span>}
@@ -345,16 +349,16 @@ export default function Home() {
                 </Link>
               ))}
             </div>
-          ) : <p className="home-empty">No regional reports are available.</p>}
+          ) : <p className="home-empty">{t("No regional reports are available.")}</p>}
         </section>
 
         <section className="home-explore">
           <div>
-            <p className="label">Explore More</p>
-            <h2 className="font-display text-2xl font-bold">International coverage</h2>
-            <p className="mt-2 text-sm text-white/70">Major global events, crises, and developments affecting the Philippines.</p>
+            <p className="label">{t("Explore More")}</p>
+            <h2 className="font-display text-2xl font-bold">{t("International coverage")}</h2>
+            <p className="mt-2 text-sm text-white/70">{t("Major global events, crises, and developments affecting the Philippines.")}</p>
           </div>
-          <Link href="/news?feed=international" className="btn !px-5 !py-2 text-sm">Discover →</Link>
+          <Link href="/news?feed=international" className="btn !px-5 !py-2 text-sm">{t("Discover")} →</Link>
         </section>
       </div>
     </div>

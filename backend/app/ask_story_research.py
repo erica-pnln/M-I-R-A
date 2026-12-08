@@ -44,12 +44,18 @@ _SEARCH_TIMEOUT_SECONDS = max(
     2.0, float(os.getenv("ASK_STORY_SEARCH_TIMEOUT_SECONDS", "8"))
 )
 _ARTICLE_TIMEOUT_SECONDS = max(
-    2.0, float(os.getenv("ASK_STORY_SOURCE_TIMEOUT_SECONDS", "7"))
+    2.0, float(os.getenv("ASK_STORY_SOURCE_TIMEOUT_SECONDS", "2"))
 )
 _SOURCE_CACHE_TTL_SECONDS = 60.0
 _SOURCE_CACHE: dict[tuple[str, int], tuple[float, list[dict]]] = {}
 _SOURCE_CACHE_LOCK = threading.Lock()
+_ARTICLE_TEXT_CACHE_SUCCESS_TTL_SECONDS = 600.0
+_ARTICLE_TEXT_CACHE_FAILURE_TTL_SECONDS = 60.0
+_ARTICLE_TEXT_CACHE: dict[str, tuple[float, str]] = {}
+_ARTICLE_TEXT_CACHE_LOCK = threading.Lock()
 _MAX_SOURCE_BYTES = 3 * 1024 * 1024
+_MAX_SELECTED_ARTICLE_TEXT_CHARS = 30000
+_SELECTED_ARTICLE_PUBLISHERS = ("greenleft.org.au",)
 _SOURCE_COUNT_WORDS = {
     "one": 1,
     "two": 2,
@@ -71,15 +77,22 @@ _REQUESTED_SOURCE_COUNT = re.compile(
 _RESEARCH_REQUEST_NOISE = {
     "about", "article", "at", "can", "comprehensive", "create", "detailed",
     "draft", "explain", "find", "from", "give", "how", "investigate", "least",
-    "many", "me", "more", "need", "needed", "news", "of", "only", "please", "related",
+    "many", "me", "more", "need", "needed", "news", "of", "only", "please",
+    "provide", "related", "s", "topic", "topics",
     "report", "reports", "research", "source", "sources", "story", "than", "the", "this",
     "to", "up", "what", "with", "write", "evidence", "reference", "references",
     "link", "links", "supporting", "articles",
     *_SOURCE_COUNT_WORDS,
 }
 _GENERIC_SOURCE_TOPIC_TERMS = {
-    "agency", "campaign", "government", "latest", "new", "officials", "report",
-    "reports", "role",
+    "agency", "campaign", "event", "events", "government", "initiative",
+    "initiatives", "latest", "live", "national", "officials", "president",
+    "push", "pushed", "pushes", "pushing", "regional", "report", "reports",
+    "role", "stronger", "trial", "update", "updates", "vice",
+    "beat", "beats", "club", "clubs", "defeat", "defeated", "epl", "first",
+    "football", "game", "games", "league", "man", "match", "matches",
+    "premier", "season", "since", "soccer", "sport", "sports", "team",
+    "teams", "time", "victory", "win", "wins", "winning",
 }
 _BROAD_TOPIC_TERMS = {
     "avenue", "bridge", "car", "cars", "city", "commute", "commuting",
@@ -93,8 +106,15 @@ _TRANSPORT_TOPIC_TERMS = _BROAD_TOPIC_TERMS - {
     "city", "department", "development", "infrastructure", "public", "works",
 }
 _PHILIPPINE_CONTEXT_TERMS = {
-    "caloocan", "cebu", "davao", "dpwh", "iloilo", "luzon", "manila",
-    "mindanao", "philippine", "philippines", "visayas",
+    "agusan", "caloocan", "caraga", "cebu", "davao", "dpwh", "iloilo",
+    "luzon", "manila", "mindanao", "philippine", "philippines", "surigao",
+    "visayas",
+}
+_PROTEST_EVENT_TERMS = {
+    "demonstration", "demonstrations", "demonstrator", "demonstrators",
+    "march", "marched", "marches", "marching", "protest", "protested",
+    "protesting", "protestor", "protestors", "protester", "protesters",
+    "protests", "rallied", "rallies", "rally", "rallying",
 }
 _PHILIPPINE_PUBLISHER_DOMAINS = {
     "bworldonline.com", "gmanetwork.com", "inquirer.net", "manilastandard.net",
@@ -117,9 +137,20 @@ def requested_source_count(request: str, default: int = 4) -> int:
 
 def _relevance_terms(text: str) -> set[str]:
     return {
-        token for token in intelligence._tokens(text)
-        if token not in _RESEARCH_REQUEST_NOISE and not token.isdigit()
+        normalized
+        for token in intelligence._tokens(text)
+        for normalized in (
+            token[:-2] if token.endswith("'s") else token,
+        )
+        if normalized not in _RESEARCH_REQUEST_NOISE and not normalized.isdigit()
     }
+
+
+def _has_requested_event_match(request: str, candidate_text: str) -> bool:
+    requested_events = _relevance_terms(request) & _PROTEST_EVENT_TERMS
+    return not requested_events or bool(
+        _relevance_terms(candidate_text) & _PROTEST_EVENT_TERMS
+    )
 
 
 def _publisher_name_tokens(value: str) -> set[str]:
@@ -154,6 +185,19 @@ def _same_publisher(article: dict, candidate: dict) -> bool:
     )
 
 
+def _is_duplicate_live_update(article: dict, candidate: dict) -> bool:
+    article_title = str(article.get("title") or "")
+    candidate_title = str(candidate.get("title") or "")
+    if not (
+        re.search(r"\blive\s+updates?\b", article_title, re.IGNORECASE)
+        and re.search(r"\blive\s+updates?\b", candidate_title, re.IGNORECASE)
+    ):
+        return False
+    article_terms = _relevance_terms(article_title)
+    candidate_terms = _relevance_terms(candidate_title)
+    return len(article_terms & candidate_terms) >= 4
+
+
 def _is_relevant_to_story(
     article: dict,
     request: str,
@@ -178,22 +222,39 @@ def _is_relevant_to_story(
     story_topic_terms = (
         _relevance_terms(story_text)
         - _GENERIC_SOURCE_TOPIC_TERMS
-        - _BROAD_TOPIC_TERMS
+        - _PHILIPPINE_CONTEXT_TERMS
     )
     candidate_topic_terms = (
-        candidate_terms - _GENERIC_SOURCE_TOPIC_TERMS - _BROAD_TOPIC_TERMS
+        candidate_terms - _GENERIC_SOURCE_TOPIC_TERMS
+        - _PHILIPPINE_CONTEXT_TERMS
     )
     topic_matches = story_topic_terms & candidate_topic_terms
 
     if require_requested_topics:
+        requested_terms = _relevance_terms(request)
+        if not _has_requested_event_match(
+            request, " ".join(
+                str(candidate.get(key) or "")
+                for key in ("title", "summary")
+            )
+        ):
+            return False
         requested_topics = (
-            _relevance_terms(request) - _GENERIC_SOURCE_TOPIC_TERMS
+            requested_terms
+            - _GENERIC_SOURCE_TOPIC_TERMS
+            - _BROAD_TOPIC_TERMS
+            - _PHILIPPINE_CONTEXT_TERMS
         )
-        if requested_topics and not (requested_topics & candidate_terms):
+        requested_topic_matches = requested_topics & candidate_terms
+        minimum_requested_matches = min(2, len(requested_topics))
+        if (
+            requested_topics
+            and len(requested_topic_matches) < minimum_requested_matches
+        ):
             return False
         return len(topic_matches) >= 2
 
-    if (story_terms - _BROAD_TOPIC_TERMS) & (candidate_terms - _BROAD_TOPIC_TERMS):
+    if len(topic_matches) >= 2:
         return True
 
     story_is_philippine = bool(
@@ -210,7 +271,7 @@ def _is_relevant_to_story(
     return bool(
         story_is_philippine
         and candidate_is_philippine
-        and story_topics & candidate_topics
+        and len(story_topics & candidate_topics) >= 2
     )
 
 
@@ -232,6 +293,7 @@ def related_sources(
             not candidate
             or candidate["url"] in seen_urls
             or _same_publisher(article, candidate)
+            or _is_duplicate_live_update(article, candidate)
             or not _is_relevant_to_story(
                 article,
                 request,
@@ -286,7 +348,7 @@ def _search_query(article: dict, request: str) -> str:
         "generate", "give", "investigate", "news", "please", "report", "story",
         "write", "about", "this", "that", "with", "from", "what", "how",
         "at", "least", "many", "more", "need", "needed", "only", "related",
-        "source", "sources", "than", "up",
+        "related", "source", "sources", "than", "up",
         *_SOURCE_COUNT_WORDS,
     }
     focus = [
@@ -296,6 +358,19 @@ def _search_query(article: dict, request: str) -> str:
     return " ".join(
         [str(article.get("title", "")).strip(), *focus[:10]]
     )[:300].strip()
+
+
+def _source_request_query(request: str) -> str:
+    ignored = (
+        _RESEARCH_REQUEST_NOISE
+        | _GENERIC_SOURCE_TOPIC_TERMS
+        | _BROAD_TOPIC_TERMS
+        | _PHILIPPINE_CONTEXT_TERMS
+    )
+    return " ".join(
+        token for token in intelligence._tokens(request.replace("-", " "))
+        if token not in ignored and not token.isdigit()
+    )[:200]
 
 
 def _broad_search_query(article: dict) -> str:
@@ -452,7 +527,7 @@ def external_sources(query: str, *, limit: int = 5) -> list[dict]:
             for result in pool.map(
                 lambda search_query: _google_news_candidates(
                     search_query,
-                    limit=max(24, limit * 5),
+                    limit=max(12, limit * 2),
                     timeout=1.2,
                     resolve_timeout=1.0,
                 ),
@@ -503,19 +578,84 @@ def external_sources(query: str, *, limit: int = 5) -> list[dict]:
     return results
 
 
-def _fetch_article_text(source: dict) -> str:
-    if not _trusted_domain(source.get("url", "")):
+def research_topic_sources(query: str, *, limit: int = 5) -> tuple[list[dict], str]:
+    """Search trusted publishers and retrieve article text for a standalone topic."""
+    sources = external_sources(query, limit=limit)
+    sources_needing_text = [
+        source for source in sources
+        if len(str(source.get("summary") or "").strip()) < 240
+    ][:2]
+    for source in sources:
+        source["article_text"] = ""
+        source["evidence"] = source.get("summary", "")
+    if sources_needing_text:
+        with ThreadPoolExecutor(max_workers=len(sources_needing_text)) as pool:
+            futures = {
+                pool.submit(_fetch_article_text, source): source
+                for source in sources_needing_text
+            }
+            for future in as_completed(futures):
+                source = futures[future]
+                source["article_text"] = future.result()
+                if source["article_text"]:
+                    source["evidence"] = source["article_text"]
+
+    if len(sources) >= limit:
+        disclosure = (
+            f"Research retrieval found {len(sources)} distinct trusted, relevant "
+            "supporting sources."
+        )
+    elif sources:
+        disclosure = (
+            f"Research retrieval found only {len(sources)} distinct trusted, relevant "
+            f"supporting sources ({limit} requested). Disclose this limitation and "
+            f"do not claim that {limit} sources were reviewed."
+        )
+    else:
+        disclosure = (
+            "Research retrieval found no trusted, relevant supporting sources. "
+            "Do not present unsupported facts as verified."
+        )
+    return sources, disclosure
+
+
+def _is_selected_article_publisher(url: str) -> bool:
+    try:
+        parts = urlsplit(url)
+        hostname = (parts.hostname or "").lower().rstrip(".")
+    except ValueError:
+        return False
+    return parts.scheme.lower() == "https" and any(
+        hostname == domain or hostname.endswith(f".{domain}")
+        for domain in _SELECTED_ARTICLE_PUBLISHERS
+    )
+
+
+def _fetch_article_text(
+    source: dict,
+    *,
+    max_chars: int = 2600,
+    allow_selected_publisher: bool = False,
+) -> str:
+    source_url = str(source.get("url") or "")
+    if not _trusted_domain(source_url) and not (
+        allow_selected_publisher and _is_selected_article_publisher(source_url)
+    ):
         return ""
     try:
         with httpx.stream(
             "GET",
-            source["url"],
+            source_url,
             timeout=_ARTICLE_TIMEOUT_SECONDS,
             follow_redirects=True,
             headers={"User-Agent": "MIRA/0.1 (Ask Story research)"},
         ) as response:
             response.raise_for_status()
-            if not _trusted_domain(str(response.url)):
+            response_url = str(response.url)
+            if not _trusted_domain(response_url) and not (
+                allow_selected_publisher
+                and _is_selected_article_publisher(response_url)
+            ):
                 logger.info("Skipping untrusted redirected Ask Story source URL.")
                 return ""
             content_type = response.headers.get("content-type", "").lower()
@@ -539,16 +679,68 @@ def _fetch_article_text(source: dict) -> str:
         import trafilatura
         text = trafilatura.extract(
             page,
-            url=str(response.url),
+            url=response_url,
             favor_precision=True,
             include_comments=False,
         )
-        return re.sub(r"\s+", " ", text or "").strip()[:2600]
+        return re.sub(r"\s+", " ", text or "").strip()[:max_chars]
     except (httpx.HTTPError, ValueError, UnicodeError) as exc:
         logger.info("Could not retrieve full text for Ask Story source: %s", exc)
     except Exception:
         logger.exception("Could not extract full text for Ask Story source.")
     return ""
+
+
+def fetch_original_article_text(article: dict) -> str:
+    """Fetch full text from a trusted selected-article URL."""
+    source_url = str(article.get("url") or "")
+    now = time.monotonic()
+    with _ARTICLE_TEXT_CACHE_LOCK:
+        cached = _ARTICLE_TEXT_CACHE.get(source_url)
+        if cached:
+            cached_at, cached_text = cached
+            ttl = (
+                _ARTICLE_TEXT_CACHE_SUCCESS_TTL_SECONDS
+                if cached_text
+                else _ARTICLE_TEXT_CACHE_FAILURE_TTL_SECONDS
+            )
+            if now - cached_at < ttl:
+                return cached_text
+            _ARTICLE_TEXT_CACHE.pop(source_url, None)
+
+    article_url = source_url
+    if not _trusted_domain(article_url) and not _is_selected_article_publisher(
+        article_url
+    ):
+        if not news._google_article_id(article_url):
+            return ""
+        article_url = news._decode_google_news_urls(
+            [article_url], timeout=2
+        ).get(article_url, "")
+        if not article_url:
+            fetched_text = ""
+        else:
+            fetched_text = _fetch_article_text(
+                {**article, "url": article_url},
+                max_chars=_MAX_SELECTED_ARTICLE_TEXT_CHARS,
+                allow_selected_publisher=True,
+            )
+    else:
+        fetched_text = _fetch_article_text(
+            {**article, "url": article_url},
+            max_chars=_MAX_SELECTED_ARTICLE_TEXT_CHARS,
+            allow_selected_publisher=True,
+        )
+
+    with _ARTICLE_TEXT_CACHE_LOCK:
+        if len(_ARTICLE_TEXT_CACHE) >= 128:
+            oldest_url = min(
+                _ARTICLE_TEXT_CACHE,
+                key=lambda url: _ARTICLE_TEXT_CACHE[url][0],
+            )
+            _ARTICLE_TEXT_CACHE.pop(oldest_url, None)
+        _ARTICLE_TEXT_CACHE[source_url] = (time.monotonic(), fetched_text)
+    return fetched_text
 
 
 def research_sources(
@@ -581,8 +773,12 @@ def research_sources(
 
     title_query = str(article.get("title", "")).strip()
     search_query = _search_query(article, request)
+    request_query = (
+        _source_request_query(request) if not fetch_article_text else ""
+    )
     queries = []
     for query in (
+        request_query,
         search_query,
         title_query,
         _broad_search_query(article),
@@ -594,7 +790,7 @@ def research_sources(
 
     target_domains = limit
     if not fetch_article_text and len(candidates) < target_domains:
-        fallback_query = " ".join(
+        fallback_query = request_query or " ".join(
             sorted(_relevance_terms(f"{title_query} {request}"))
         )
         for candidate in external_sources(
@@ -608,6 +804,7 @@ def research_sources(
                 and (
                     not _same_publisher(article, candidate)
                 )
+                and not _is_duplicate_live_update(article, candidate)
                 and _is_relevant_to_story(
                     article,
                     request,
@@ -617,8 +814,9 @@ def research_sources(
             ):
                 seen_domains.add(candidate["domain"])
                 candidates.append(candidate)
-        queries = []
-    search_deadline = time.monotonic() + 2.5 if not fetch_article_text else None
+        if len(candidates) >= target_domains:
+            queries = []
+    search_deadline = time.monotonic() + 5.0 if not fetch_article_text else None
     for query in queries:
         if len(seen_domains) >= target_domains:
             break
@@ -646,6 +844,7 @@ def research_sources(
             if (
                 candidate["domain"] in seen_domains
                 or _same_publisher(article, candidate)
+                or _is_duplicate_live_update(article, candidate)
                 or not _is_relevant_to_story(
                     article,
                     request,

@@ -1,6 +1,6 @@
 "use client";
-import { useParams } from "next/navigation";
-import { useEffect, useState } from "react";
+import { useSearchParams } from "next/navigation";
+import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { api } from "@/lib/api";
 import Chat from "@/components/Chat";
@@ -13,8 +13,12 @@ const List = ({ items }) => (items?.length ? <ul className="list-disc space-y-1 
 export default function Story() {
   const { language, t } = useLanguage();
   const dateLocale = language === "fil" ? "fil-PH" : language === "ceb" ? "ceb-PH" : "en-US";
-  const { id } = useParams();
+  const searchParams = useSearchParams();
+  const id = searchParams.get("id");
   const [a, setA] = useState(null);
+  const [chatExpanded, setChatExpanded] = useState(false);
+  const storyChatRef = useRef(null);
+  const chatSizeButtonRef = useRef(null);
   const [error, setError] = useState("");
   const [analysis, setAnalysis] = useState(null);
   const [analyzing, setAnalyzing] = useState(false);
@@ -24,6 +28,49 @@ export default function Story() {
   const [usingCachedArticle, setUsingCachedArticle] = useState(false);
   const [connectionIssue, setConnectionIssue] = useState(false);
   const [online, setOnline] = useState(true);
+
+  useEffect(() => {
+    if (!chatExpanded) return undefined;
+    const previousOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+
+    function handleKeyDown(event) {
+      if (event.key === "Escape") {
+        setChatExpanded(false);
+        return;
+      }
+      if (event.key !== "Tab") return;
+
+      const focusable = Array.from(
+        storyChatRef.current?.querySelectorAll(
+          'a[href], button:not([disabled]), textarea:not([disabled]), input:not([disabled]), [tabindex]:not([tabindex="-1"])',
+        ) || [],
+      );
+      if (!focusable.length) {
+        event.preventDefault();
+        return;
+      }
+      const first = focusable[0];
+      const last = focusable[focusable.length - 1];
+      if (event.shiftKey && document.activeElement === first) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && document.activeElement === last) {
+        event.preventDefault();
+        first.focus();
+      }
+    }
+
+    window.addEventListener("keydown", handleKeyDown);
+    storyChatRef.current
+      ?.querySelector("[data-story-chat-size-toggle]")
+      ?.focus();
+    return () => {
+      document.body.style.overflow = previousOverflow;
+      window.removeEventListener("keydown", handleKeyDown);
+      chatSizeButtonRef.current?.focus();
+    };
+  }, [chatExpanded]);
 
   useEffect(() => {
     const updateOnline = () => setOnline(navigator.onLine);
@@ -37,6 +84,11 @@ export default function Story() {
   }, []);
 
   useEffect(() => {
+    if (!id) {
+      setCoverageLoading(false);
+      return;
+    }
+
     let cancelled = false;
     async function loadArticle() {
       let cachedArticle = null;
@@ -90,6 +142,7 @@ export default function Story() {
     finally { setAnalyzing(false); }
   }
 
+  if (!id) return <p className="text-red-400">{t("Story ID is missing.")}</p>;
   if (error && !a) return <p className="text-red-400">{t(error)}</p>;
   if (!a) return <p className="text-white/70">{t("Loading…")}</p>;
 
@@ -179,7 +232,21 @@ export default function Story() {
           <p className="mt-6 text-xs text-white/60">{t("AI assistance is not a guarantee that a claim is true. Verify with primary sources. The journalist makes the final judgment.")}</p>
         </article>
 
-        <aside className="glass p-5 lg:sticky lg:top-24">
+        {chatExpanded && (
+          <div
+            aria-hidden="true"
+            className="fixed inset-0 z-[90] bg-slate-950/75 backdrop-blur-sm"
+          />
+        )}
+        <aside
+          ref={storyChatRef}
+          role={chatExpanded ? "dialog" : undefined}
+          aria-modal={chatExpanded || undefined}
+          aria-labelledby="ask-story-title"
+          className={chatExpanded
+            ? "glass fixed inset-2 z-[100] flex min-h-0 flex-col overflow-hidden p-4 shadow-2xl sm:inset-4 sm:p-5 lg:inset-6"
+            : "glass p-5 lg:sticky lg:top-24"}
+        >
           <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2.5">
               <div className="grid h-10 w-10 shrink-0 place-items-center rounded-xl border border-mira-blue-light/20 bg-white/[.04] p-1">
@@ -189,17 +256,47 @@ export default function Story() {
                   className="h-full w-full object-contain"
                 />
               </div>
-              <h2 className="font-display text-xl">{t("Ask This Story")}</h2>
+              <h2 id="ask-story-title" className="font-display text-xl">{t("Ask This Story")}</h2>
             </div>
-            <Link href="/ask-story/history" className="btn-ghost !px-3 !py-1.5 text-xs">
-              {t("Conversation history")}
-            </Link>
+            <div className="flex items-center gap-1">
+              <button
+                ref={chatSizeButtonRef}
+                type="button"
+                data-story-chat-size-toggle
+                className="btn-ghost inline-flex items-center gap-1.5 !px-2.5 !py-1.5 text-xs"
+                aria-label={t(chatExpanded ? "Restore chat size" : "Expand chat")}
+                aria-expanded={chatExpanded}
+                title={t(chatExpanded ? "Restore chat size" : "Expand chat")}
+                onClick={() => setChatExpanded((expanded) => !expanded)}
+              >
+                <svg
+                  aria-hidden="true"
+                  className="h-4 w-4"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="1.8"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                >
+                  {chatExpanded
+                    ? <path d="M8 3v5H3m0-5 6 6m7 12v-5h5m0 5-6-6" />
+                    : <path d="M3 8V3h5M3 3l6 6m12 7v5h-5m5 0-6-6" />}
+                </svg>
+                <span>{t(chatExpanded ? "Restore chat size" : "Expand chat")}</span>
+              </button>
+              <Link href="/ask-story/history" className="btn-ghost !px-3 !py-1.5 text-xs">
+                {t("Conversation history")}
+              </Link>
+            </div>
           </div>
           <Chat endpoint="/api/ask" extra={{ article_id: id }}
+            storageKey={`mira:ask-story:${id}`}
             intro={t("Ask about this article. I start from its text and name any extra sources.")}
             placeholder={t("Ask about this story…")}
-            suggestions={["What does this mean?", "Who is involved?", "What happened before?", "Suggest interview questions"].map(t)} />
-          <p className="mt-3 text-xs text-white/50">
+            suggestions={["What does this mean?", "Who is involved?", "What happened before?", "Suggest interview questions"].map(t)}
+            fill={chatExpanded} />
+          <p className="mt-3 shrink-0 text-xs text-white/50">
             {t("Sign in to save Ask Story conversations to your account and review them later.")}
           </p>
         </aside>
